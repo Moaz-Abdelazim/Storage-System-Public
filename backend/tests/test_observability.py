@@ -21,18 +21,28 @@ def test_health_and_request_id_header(anon):
 
 
 def test_ready_requires_migrated_schema(engine, anon, monkeypatch):
-    # create_all من غير stamp => schema مش على revision
-    monkeypatch.setattr("app.main.engine", engine)
-    r = anon.get("/api/ready")
-    assert r.status_code == 503 and r.json() == {"status": "not_ready", "reason": "schema_not_migrated"}
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
-        conn.execute(text("DELETE FROM alembic_version"))
-        conn.execute(text("INSERT INTO alembic_version VALUES ('0004')"))
-    assert anon.get("/api/ready").json() == {"status": "ready"}
-    with engine.begin() as conn:
-        conn.execute(text("UPDATE alembic_version SET version_num='old'"))
-    assert anon.get("/api/ready").json()["reason"] == "schema_outdated"
+    def drop_version_table():
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+
+    # alembic_version مش في الـ models فالـ fixture مبيمسحهوش، وعلى MySQL الـ DB بتتشارك بين التشغيلات:
+    # بنضمن غيابه قبل الاختبار (بقايا تشغيل قديم) وبعده (حتى لو الاختبار فشل)
+    drop_version_table()
+    try:
+        # create_all من غير stamp => schema مش على revision
+        monkeypatch.setattr("app.main.engine", engine)
+        r = anon.get("/api/ready")
+        assert r.status_code == 503 and r.json() == {"status": "not_ready", "reason": "schema_not_migrated"}
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
+            conn.execute(text("DELETE FROM alembic_version"))
+            conn.execute(text("INSERT INTO alembic_version VALUES ('0004')"))
+        assert anon.get("/api/ready").json() == {"status": "ready"}
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE alembic_version SET version_num='old'"))
+        assert anon.get("/api/ready").json()["reason"] == "schema_outdated"
+    finally:
+        drop_version_table()
 
 
 def test_ready_reports_unreachable_db_without_details(monkeypatch):
