@@ -1,3 +1,4 @@
+# المطلوب Python 3.11 أو أحدث (الريبو بيتجرّب على 3.12): starlette وpydantic-settings وpillow المثبّتة هنا بتطلب Requires-Python >=3.11، وعلى Python أقدم pip بيرد بـ "No matching distribution found" مع إنها موجودة على PyPI.
 # الإصدارات دي هي اللي اتختبرت فعليًا (532+ اختبار على SQLite وMySQL 8) ومفيهاش ثغرات معروفة وقت التثبيت (pip-audit).
 # ممنوع ترقية أي حزمة من غير تشغيل الاختبارات + pip-audit (الـ CI بيعمل كده تلقائيًا).
 fastapi==0.162.0

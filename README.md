@@ -13,6 +13,7 @@
 الأدمن (دور **مدير النظام**) بيعمل أدوار بصلاحيات من الكتالوج (`backend/app/permissions.py`) من صفحة «الأدوار والصلاحيات»، وبيعيّنها للمستخدمين. السيرفر هو اللي بيفرض الصلاحيات على كل endpoint؛ الواجهة بتخفي الأزرار والصفحات كتلميحات بس. القيم المالية (أسعار الشراء، إجماليات الوارد، قيمة المخزون، التقارير) محجوبة (`null`) بدون صلاحية `finance.view`.
 
 ## تشغيل للتطوير
+**المطلوب Python 3.11 أو أحدث** (الريبو بيتجرّب على 3.12). على Python 3.10 أو أقدم `pip install` بيفشل بـ`No matching distribution found` لأن `starlette` و`pydantic-settings` و`pillow` المثبّتة في `requirements.txt` بتطلب `Requires-Python >=3.11` (الإصدارات موجودة على PyPI لكن pip بيخبّيها).
 ```bash
 cd backend
 python3 -m venv .venv && source .venv/bin/activate
