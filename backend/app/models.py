@@ -510,6 +510,30 @@ for _name, _col in _EXTRA_INDEXES:
     Index(_name, _col)
 
 
+
+class ImageBatch(Base):
+    """
+    حالة دورة حياة دفعة رفع صور المنتجات. الصور وقايمة العناصر نفسها في staging/<token>/meta.json على مخزن الوسائط؛
+    الجدول ده هو المرجع الوحيد لمين "ماسك" الدفعة دلوقتي، وانتقالات حالته ذرّية (UPDATE ... WHERE status=...) فمفيش طلبين يطبّقوا نفس الدفعة.
+    - status: pending -> applying -> applied | discarded (applying بيتسترجع بعد انتهاء الـ lease لو الـ process وقع).
+    - generation: بيزيد مع كل استحواذ على الدفعة (fencing token): أي طلب قديم بيكمل بعد ما غيره استحوذ بيتوقف.
+    - lease_expires_at: UTC (مش توقيت القاهرة، عشان تغيير التوقيت الصيفي ما يأثرش على الـ lease).
+    """
+    __tablename__ = "image_batches"
+
+    token = Column(String(32), primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    status = Column(String(16), nullable=False, default="pending")
+    generation = Column(Integer, nullable=False, default=0)
+    lease_expires_at = Column(DateTime, nullable=True)
+    replace_existing = Column(Boolean, nullable=False, default=False)
+    result_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=now_cairo)
+    updated_at = Column(DateTime, default=now_cairo, onupdate=now_cairo)
+
+    __table_args__ = (CheckConstraint("status IN ('pending', 'applying', 'applied', 'discarded')", name="status_valid"),)
+
+
 @event.listens_for(Location, "before_insert")
 @event.listens_for(Location, "before_update")
 def _sync_location_parent_key(mapper, connection, target):
