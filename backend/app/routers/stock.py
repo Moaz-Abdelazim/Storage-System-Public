@@ -307,7 +307,7 @@ def add_stock_in(
                 invoice_id=invoice.id, product_id=item.product_id, quantity=float(q3(item.quantity)),
                 unit_price=item.unit_price, location_id=target.id,
             ))
-            inventory.add_stock(db, item.product_id, target.id, item.quantity)
+            inventory.add_stock(db, item.product_id, target.id, item.quantity, ref=f"stock_in:{invoice.id}")
         audit(db, current_user, "stock_in", invoice.id, "create",
               {"items": len(payload.items), "supplier_id": payload.supplier_id})
         db.commit()
@@ -359,7 +359,7 @@ def void_stock_in(
                 detail="مينفعش نلغي الإذن لأن الكميات دي اتصرفت أو اتنقلت أو اتحجزت: " + inventory.shortages_message(bad),
             )
         for (product_id, location_id), qty in sorted(back.items()):
-            inventory.remove_stock(db, product_id, location_id, qty)
+            inventory.remove_stock(db, product_id, location_id, qty, ref=f"stock_in_void:{invoice_id}")
         for product_id, qty in sorted(legacy.items()):
             inventory.adjust_product_total_only(db, product_id, -qty)
         inv.status = "voided"
@@ -423,7 +423,7 @@ def add_stock_out(
             if status == "reserved":
                 inventory.reserve_stock(db, product_id, location_id, qty)
             elif status == "completed":
-                inventory.remove_stock(db, product_id, location_id, qty)
+                inventory.remove_stock(db, product_id, location_id, qty, ref=f"stock_out:{invoice.id}")
         db.flush()
         db.refresh(invoice)
         audit(db, current_user, "stock_out", invoice.id, {"quote": "create_quote", "reserved": "create_reserved", "completed": "create"}[status],
@@ -579,7 +579,7 @@ def complete_reservation(
                 raise HTTPException(status_code=409, detail="مكان الحجز اتمسح - مينفعش نكمل الصرف. فك الحجز وأنشئ حجز جديد")
         lock_products(db, sorted({it.product_id for it in invoice.items}))
         for (product_id, location_id), qty in sorted(reserved.items()):
-            inventory.fulfill_reservation(db, product_id, location_id, qty)
+            inventory.fulfill_reservation(db, product_id, location_id, qty, ref=f"stock_out:{invoice_id}")
         now = now_cairo()
         invoice.status, invoice.completed_at, invoice.date = "completed", now, now
         audit(db, current_user, "stock_out", invoice.id, "complete", _out_summary(invoice))
@@ -657,7 +657,7 @@ def void_stock_out(
                     inventory.release_reservation(db, product_id, location_id, qty)
             else:
                 for (product_id, location_id), qty in sorted(lines.items()):
-                    inventory.add_stock(db, product_id, location_id, qty)
+                    inventory.add_stock(db, product_id, location_id, qty, ref=f"stock_out_void:{invoice_id}")
                 for product_id, qty in sorted(legacy.items()):
                     inventory.adjust_product_total_only(db, product_id, qty)
         invoice.status = "voided"

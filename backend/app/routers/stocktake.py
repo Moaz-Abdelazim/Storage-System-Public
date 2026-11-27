@@ -440,7 +440,7 @@ def approve(
         shortage = surplus = 0.0
         now = now_cairo()
         for l, target, on_hand, code in plan:
-            inventory.set_location_quantity(db, l.product_id, l.location_id, target)
+            inventory.set_location_quantity(db, l.product_id, l.location_id, target, kind="stocktake", ref=f"stocktake:{st.id}")
             d = float(q3(l.counted_qty - l.system_qty))
             surplus += max(d, 0)
             shortage += max(-d, 0)

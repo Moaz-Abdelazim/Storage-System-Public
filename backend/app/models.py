@@ -478,6 +478,15 @@ class StocktakeLine(Base):
     system_qty = Column(Qty(), nullable=False)  # snapshot وقت الإنشاء
     counted_qty = Column(Qty(), nullable=True)  # NULL = لسه ماتعدّش
     unit_price = Column(Money(), nullable=True)  # snapshot لسعر بيع المنتج (تقييم الفروقات)
+    # --- وقت العد والمتوقع (migration 0005). كلهم NULL في الأسطر القديمة (اللي اتعملت قبل الـ migration) ---
+    snapshot_seq = Column(Integer, nullable=True)  # آخر seq في سجل حركات (المنتج+المكان) وقت اللقطة. NULL = سطر قديم: لازم إعادة عد
+    counted_at = Column(DateTime, nullable=True)  # وقت تسجيل العد في النظام (وقت الحفظ)
+    declared_count_at = Column(DateTime, nullable=True)  # وقت العد الفعلي لو المستخدم أعلنه (Excel أو إدخال متأخر). لو موجود هو اللي بيتحسب منه الـ cutoff
+    count_source = Column(String(10), nullable=True)  # app (وقت الحفظ) | declared (وقت معلن) | excel (استيراد من غير وقت = معلّق للمراجعة)
+    cutoff_seq = Column(Integer, nullable=True)  # آخر حركة اتحسبت قبل العد. NULL = وقت العد مجهول
+    expected_qty = Column(Qty(), nullable=True)  # المتوقع وقت العد = لقطة الجرد + الحركات لحد cutoff_seq
+    approved_at = Column(DateTime, nullable=True)  # السطر اتسوّى (الاعتماد الجزئي): بعدها مبيتعدّلش
+    final_qty = Column(Qty(), nullable=True)  # رصيد المكان بعد التسوية
 
     stocktake = relationship("Stocktake", back_populates="lines")
     product = relationship("Product")
@@ -532,6 +541,42 @@ class ImageBatch(Base):
     updated_at = Column(DateTime, default=now_cairo, onupdate=now_cairo)
 
     __table_args__ = (CheckConstraint("status IN ('pending', 'applying', 'applied', 'discarded')", name="status_valid"),)
+
+
+
+class StockCursor(Base):
+    """
+    عدّاد حركات لكل (منتج + مكان). بيتزوّد في **نفس الـ transaction** بتاعة تغيير الرصيد، وبيمسك قفل على صفه لحد الـ commit:
+    معاملتين على نفس (منتج + مكان) بيتسلسلوا، فترتيب seq هو ترتيب الـ commit بالظبط (عكس auto-increment اللي بيتحجز قبل الـ commit).
+    الصف عمره ما بيتمسح (على عكس product_locations اللي بيتشال لما الرصيد يوصل صفر). مفيش FK عن قصد: ده سجل تاريخي ومينفعش يمنع حذف موقع.
+    """
+    __tablename__ = "stock_cursors"
+
+    product_id = Column(Integer, primary_key=True, autoincrement=False)
+    location_id = Column(Integer, primary_key=True, autoincrement=False)
+    seq = Column(Integer, nullable=False, default=0)
+
+
+class StockMovement(Base):
+    """
+    سجل حركات المخزون (ledger): كل تغيير في الرصيد الفعلي لمكان = صف واحد (delta موجب = وارد، سالب = صادر). الحجز وفكه مش حركات (مبيغيّروش الفعلي).
+    بيتكتب من inventory.py بس، في نفس الـ transaction بتاعة تحديث الرصيد: مفيش رصيد اتغيّر من غير حركة ولا حركة من غير رصيد.
+    مجموع delta لـ (منتج + مكان) من أول الـ ledger = الرصيد، وseq متصل 1..n.
+    """
+    __tablename__ = "stock_movements"
+    __table_args__ = (
+        UniqueConstraint("product_id", "location_id", "seq", name="uq_stock_movement_seq"),
+        CheckConstraint("delta <> 0", name="delta_nonzero"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, nullable=False)
+    location_id = Column(Integer, nullable=False)
+    seq = Column(Integer, nullable=False)
+    delta = Column(Qty(), nullable=False)
+    kind = Column(String(20), nullable=False)  # in | out | transfer_in | transfer_out | adjust | stocktake
+    ref = Column(String(40), nullable=True)  # المستند/العملية اللي سبّبت الحركة، مثلًا stock_in:12 أو stock_out:7 أو stocktake:5
+    created_at = Column(DateTime, nullable=False, default=now_cairo)
 
 
 @event.listens_for(Location, "before_insert")

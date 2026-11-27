@@ -433,7 +433,7 @@ def transfer_product(
     # الخصم من المصدر بشرط الكفاية (UPDATE ذرّي) والإضافة للوجهة (upsert ذرّي). الإجمالي ما بيتغيرش.
     # لو الرصيد مش كفاية services.inventory بيرمي InsufficientStock (400 برسالة عربي من main.py).
     def _tx():
-        inventory.transfer_stock(db, product.id, from_loc.id, payload.to_location_id, qty)
+        inventory.transfer_stock(db, product.id, from_loc.id, payload.to_location_id, qty, ref="transfer")
         t = models.LocationTransfer(
             product_id=product.id,
             from_location_id=from_loc.id,

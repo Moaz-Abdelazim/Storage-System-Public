@@ -12,21 +12,28 @@
 5. الـ service مبيعملش commit - الـ endpoint هو اللي بيقرر (عشان الفاتورة كلها transaction واحد).
 6. الحجز: product_locations.reserved (جزء من quantity مش خارج منه). available = quantity - reserved.
    أي صرف/نقل/تسوية لازم يسيب quantity >= reserved (الشرط بيتفحص في الـ UPDATE نفسه). الحجز والإتمام وفكّ الحجز عمليات ذرّية بنفس الأسلوب.
+7. سجل الحركات (stock_movements): أي عملية بتغيّر **الرصيد الفعلي** لمكان بتسجّل حركتها (_log_movement) في نفس الـ transaction بعد نجاح التحديث،
+   فمفيش رصيد بيتغيّر من غير حركة ولا حركة من غير رصيد (فشل/rollback = الاتنين بيرجعوا). الحجز وفكّه مش حركات. ترتيب seq لكل (منتج + مكان) هو
+   ترتيب الـ commit: العدّاد (stock_cursors) بيتزوّد بعد قفل صف الرصيد وبيتمسك لحد الـ commit، فمعاملتين على نفس المكان بيتسلسلوا.
+   ترتيب الأقفال دايمًا: صف الرصيد ثم العدّاد (مفيش ترتيب معكوس في أي مكان = مفيش deadlock جديد).
 """
 import time
 from decimal import Decimal
 from typing import Callable, Dict, Optional, Tuple, TypeVar
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .. import models
 from ..money import q3, qty_float
+from ..timezone_utils import now_cairo
 
 PL = models.ProductLocation
 P = models.Product
+SC = models.StockCursor
+SM = models.StockMovement
 T = TypeVar("T")
 
 _MYSQL_RETRIABLE = {1205, 1213}  # lock wait timeout / deadlock
@@ -172,6 +179,28 @@ def _positive(qty) -> Decimal:
     return d
 
 
+def _log_movement(db: Session, product_id: int, location_id: int, delta, kind: str, ref: Optional[str] = None) -> None:
+    """
+    بيسجّل حركة رصيد (delta موجب = وارد، سالب = صادر) في نفس الـ transaction. بيتنادى **بعد** نجاح تحديث الرصيد (وده اللي بيمسك قفل صف الرصيد).
+    1) عدّاد (منتج + مكان) بيتزوّد بـ upsert ذرّي: صفه بيتقفل لحد الـ commit، فمعاملتين على نفس المكان بيتسلسلوا وseq = ترتيب الـ commit.
+    2) بنقرا seq الجديد (locking read: آخر قيمة، مش snapshot) ونسجّل الحركة بيه.
+    """
+    d = q3(delta)
+    if d == 0:
+        return
+    row = {"product_id": product_id, "location_id": location_id, "seq": 1}
+    dialect = _dialect(db)
+    if dialect == "mysql":
+        stmt = mysql.insert(SC).values(**row).on_duplicate_key_update(seq=SC.__table__.c.seq + 1)
+    elif dialect == "sqlite":
+        stmt = sqlite.insert(SC).values(**row).on_conflict_do_update(index_elements=["product_id", "location_id"], set_={"seq": SC.__table__.c.seq + 1})
+    else:  # pragma: no cover
+        raise RuntimeError(f"قاعدة بيانات غير مدعومة: {dialect}")
+    db.execute(stmt)
+    seq = db.execute(select(SC.seq).where(SC.product_id == product_id, SC.location_id == location_id).with_for_update()).scalar_one()
+    db.execute(insert(SM).values(product_id=product_id, location_id=location_id, seq=seq, delta=d, kind=kind, ref=ref, created_at=now_cairo()))
+
+
 # ---------------------------------------------------------------- فحص التوافر (بيجمّع كل النواقص مرة واحدة)
 def shortages(db: Session, requested: Dict[Tuple[int, int], Decimal]) -> list:
     """
@@ -221,7 +250,7 @@ def release_reservation(db: Session, product_id: int, location_id: int, qty) -> 
         raise ReservationInvalid(name, code, "المحجوز في الموقع أقل من المسجّل في الإذن")
 
 
-def fulfill_reservation(db: Session, product_id: int, location_id: int, qty) -> None:
+def fulfill_reservation(db: Session, product_id: int, location_id: int, qty, ref: Optional[str] = None) -> None:
     """إتمام الحجز: بينقص الفعلي وينهي الحجز في نفس الـ UPDATE (ذرّي)."""
     d = _positive(qty)
     res = db.execute(
@@ -235,30 +264,35 @@ def fulfill_reservation(db: Session, product_id: int, location_id: int, qty) -> 
         raise ReservationInvalid(name, code, "الرصيد الفعلي أو المحجوز في الموقع اتغيّر")
     _cleanup_empty(db, product_id, location_id)
     _bump_product_total(db, product_id, -d)
+    _log_movement(db, product_id, location_id, -d, "out", ref)
 
 
 # ---------------------------------------------------------------- العمليات العامة
-def add_stock(db: Session, product_id: int, location_id: int, qty) -> None:
+def add_stock(db: Session, product_id: int, location_id: int, qty, ref: Optional[str] = None) -> None:
     """وارد/إرجاع: يزوّد المكان وإجمالي المنتج."""
     d = _positive(qty)
     _inc_location(db, product_id, location_id, d)
     _bump_product_total(db, product_id, d)
+    _log_movement(db, product_id, location_id, d, "in", ref)
 
 
-def remove_stock(db: Session, product_id: int, location_id: int, qty) -> None:
+def remove_stock(db: Session, product_id: int, location_id: int, qty, ref: Optional[str] = None) -> None:
     """صرف: يخصم من المكان وإجمالي المنتج. بيرمي InsufficientStock."""
     d = _positive(qty)
     _dec_location(db, product_id, location_id, d)
     _bump_product_total(db, product_id, -d)
+    _log_movement(db, product_id, location_id, -d, "out", ref)
 
 
-def transfer_stock(db: Session, product_id: int, from_location_id: int, to_location_id: int, qty) -> None:
+def transfer_stock(db: Session, product_id: int, from_location_id: int, to_location_id: int, qty, ref: Optional[str] = None) -> None:
     """نقل بين مكانين (الإجمالي ما بيتغيرش)."""
     if from_location_id == to_location_id:
         raise ValueError("مكان النقل منه ومكان النقل إليه لازم يكونوا مختلفين")
     d = _positive(qty)
     _dec_location(db, product_id, from_location_id, d)
     _inc_location(db, product_id, to_location_id, d)
+    _log_movement(db, product_id, from_location_id, -d, "transfer_out", ref)
+    _log_movement(db, product_id, to_location_id, d, "transfer_in", ref)
 
 
 def adjust_product_total_only(db: Session, product_id: int, delta) -> None:
@@ -276,9 +310,10 @@ class BelowReserved(Exception):
         )
 
 
-def set_location_quantity(db: Session, product_id: int, location_id: int, new_qty) -> Tuple[Decimal, Decimal]:
+def set_location_quantity(db: Session, product_id: int, location_id: int, new_qty, kind: str = "adjust", ref: Optional[str] = None) -> Tuple[Decimal, Decimal]:
     """
     تصحيح/جرد: يضبط رصيد المكان على قيمة محددة (0 = يمسح الصف). بيرجّع (القديم، الجديد) للمكان.
+    الفرق (الجديد - القديم) بيتسجّل كحركة من نوع kind (adjust للتصحيح اليدوي، stocktake للجرد).
     الإجمالي بيتحدّث بالفرق (delta) بشكل نسبي - فالحركات اللي حصلت بالتوازي مبتضيعش.
     مينفعش القيمة الجديدة تقل عن المحجوز في المكان (BelowReserved).
     """
@@ -302,10 +337,11 @@ def set_location_quantity(db: Session, product_id: int, location_id: int, new_qt
         db.execute(delete(PL).where(PL.product_id == product_id, PL.location_id == location_id),
                    execution_options={"synchronize_session": False})
     _bump_product_total(db, product_id, target - old)
+    _log_movement(db, product_id, location_id, target - old, kind, ref)
     return old, target
 
 
-def replace_locations(db: Session, product_id: int, wanted: Dict[int, Decimal]) -> Tuple[Decimal, Decimal]:
+def replace_locations(db: Session, product_id: int, wanted: Dict[int, Decimal], ref: Optional[str] = None) -> Tuple[Decimal, Decimal]:
     """
     بيستبدل توزيع المنتج على الأماكن بالقايمة (أي مكان مش فيها بيتصفّر). بيرجّع (الإجمالي القديم، الجديد).
     """
@@ -315,7 +351,7 @@ def replace_locations(db: Session, product_id: int, wanted: Dict[int, Decimal]) 
         for lid, qty in db.execute(select(PL.location_id, PL.quantity).where(PL.product_id == product_id).with_for_update()).all()
     }
     for lid in sorted(set(current) | set(wanted)):
-        set_location_quantity(db, product_id, lid, wanted.get(lid, Decimal(0)))
+        set_location_quantity(db, product_id, lid, wanted.get(lid, Decimal(0)), ref=ref)
     return old_total, product_total(db, product_id)
 
 
