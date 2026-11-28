@@ -248,6 +248,7 @@ _add("/api/stock", {
     "GET /out/{invoice_id}/edit-data": (ANY, ("stock_out.quote", "stock_out.reserve")),
     "GET /in": (ALL, ("invoices.view",)),
     "GET /in/{invoice_id}": (ALL, ("invoices.view",)),
+    "GET /in/last-price/{product_id}": (ALL, ("finance.view",)),
     "GET /out": (ALL, ("invoices.view",)),
     "GET /out/{invoice_id}": (ALL, ("invoices.view",)),
     "GET /log": (ANY, ("invoices.view", "transfers.view")),

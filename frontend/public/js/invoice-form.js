@@ -20,7 +20,7 @@ function beep() {
 }
 const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
 const blankLine = (loc = null) => ({
-  key: ++lineKey, product: null, option: null, quantity: null, unit_price: null,
+  key: ++lineKey, product: null, option: null, quantity: null, unit_price: null, lastPrice: undefined,  // lastPrice (وارد): آخر سعر شراء للعرض (null = مفيش شراء سابق، undefined = لسه/مش متاح)
   location: loc, locData: null, locOptions: [], over: false,
 });
 
@@ -96,6 +96,7 @@ export function registerInvoice(name, kind) {
         let line = this.lines.length === 1 && !this.lines[0].product ? this.lines[0] : null;  // السطر الفاضي الوحيد بيتستخدم
         if (!line) { this.addLine(); line = this.lines[this.lines.length - 1]; }
         line.option = option; line.product = p; line.quantity = 1; line.over = false;
+        if (isIn) this.fetchLastPrice(line);
         if (!isIn) {
           line.unit_price = p.price || 0;
           line.locOptions = locOptions;
@@ -147,11 +148,20 @@ export function registerInvoice(name, kind) {
       },
       removeLine(i) { if (this.lines.length > 1) this.lines.splice(i, 1); },
 
+      // آخر سعر شراء للمنتج (للعرض بس: السيرفر هو اللي بيحطه عند الحفظ لو الخانة فاضية). تكلفة: لمن عنده finance.view بس
+      async fetchLastPrice(l) {
+        l.lastPrice = undefined;
+        if (!isIn || !this.canFinance || !l.product) return;
+        const pid = l.product.id;
+        try { const r = await api.get(`/api/stock/in/last-price/${pid}`); if (l.product && l.product.id === pid) l.lastPrice = r.last_purchase_price; } catch (e) { l.lastPrice = undefined; }
+      },
+
       async pickProduct(l, option) {
         l.option = option || null;
         l.product = option ? option.data : null;
         l.locOptions = []; l.locData = null; l.over = false;
-        if (!option) { if (!isIn) l.location = null; return; }
+        if (!option) { if (!isIn) l.location = null; l.lastPrice = undefined; return; }
+        if (isIn) this.fetchLastPrice(l);
         if (!isIn) {
           l.unit_price = l.product.price || 0;
           l.location = null;

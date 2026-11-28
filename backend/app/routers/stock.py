@@ -281,6 +281,34 @@ def _set_totals(invoice: models.StockOutInvoice, totals: dict) -> None:
 # =====================================================================
 #  إذن إضافة (وارد): completed / voided
 # =====================================================================
+def _last_purchase_prices(db: Session, product_ids) -> dict:
+    """آخر سعر شراء لكل منتج: أحدث بند (بترتيب التسجيل) في إذن إضافة completed (مش ملغي) سعره موجود وأكبر من صفر.
+    الصفر والفاضي مش سعر شراء للافتراضي. بيرجّع {product_id: السعر} للمنتجات اللي ليها شراء سابق بس."""
+    ids = sorted({int(i) for i in product_ids})
+    if not ids:
+        return {}
+    SI, SIV = models.StockInItem, models.StockInInvoice
+    latest = (
+        select(func.max(SI.id)).join(SIV, SIV.id == SI.invoice_id)
+        .where(SI.product_id.in_(ids), SIV.status == "completed", SI.unit_price.isnot(None), SI.unit_price > 0)
+        .group_by(SI.product_id)
+    )
+    return {pid: float(price) for pid, price in db.execute(select(SI.product_id, SI.unit_price).where(SI.id.in_(latest)))}
+
+
+@router.get("/in/last-price/{product_id}")
+def last_purchase_price(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_permission("finance.view")),
+):
+    """آخر سعر شراء للمنتج (للعرض في فورم إذن الإضافة). تكلفة: finance.view بس. null = مفيش شراء سابق (هيتسجل «بدون تكلفة»)."""
+    if not db.query(models.Product.id).filter(models.Product.id == product_id).first():
+        raise HTTPException(status_code=404, detail="المنتج مش موجود")
+    return {"product_id": product_id, "last_purchase_price": _last_purchase_prices(db, [product_id]).get(product_id)}
+
+
+
 @router.post("/in", response_model=schemas.StockInInvoiceOut)
 def add_stock_in(
     payload: schemas.StockInInvoiceCreate,
@@ -303,6 +331,10 @@ def add_stock_in(
         targets = [resolve_receiving_location(idx, item.warehouse_id, item.location_id) for item in payload.items]
         _load_products(db, payload.items)  # قفل المنتجات بترتيب ثابت + التأكد إنها مفعّلة
 
+        # سعر الشراء الفاضي بياخد آخر سعر شراء (لكل الأدوار: ده بيتسجل جوه السيرفر ومبيترجعش لمن ملوش finance.view).
+        # أي قيمة صريحة (حتى صفر) مبتتغيّرش. مفيش شراء سابق: بيفضل null = «بدون تكلفة»
+        defaults = _last_purchase_prices(db, {i.product_id for i in payload.items if i.unit_price is None})
+
         invoice = models.StockInInvoice(
             supplier_id=payload.supplier_id,
             received_by_id=current_user.id,
@@ -318,7 +350,7 @@ def add_stock_in(
         for item, target in zip(payload.items, targets):
             db.add(models.StockInItem(
                 invoice_id=invoice.id, product_id=item.product_id, quantity=float(q3(item.quantity)),
-                unit_price=item.unit_price, location_id=target.id,
+                unit_price=item.unit_price if item.unit_price is not None else defaults.get(item.product_id), location_id=target.id,
             ))
             inventory.add_stock(db, item.product_id, target.id, item.quantity, ref=f"stock_in:{invoice.id}")
         audit(db, current_user, "stock_in", invoice.id, "create",
