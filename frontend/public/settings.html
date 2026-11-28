@@ -49,6 +49,16 @@
       </form>
     </section>
 
+    <section class="card card-pad" x-show="canCompany" x-cloak>
+      <h2 class="mb-1 flex items-center gap-2 text-base font-bold"><i class="fa-solid fa-percent text-brand-500"></i>نسبة الضريبة الافتراضية</h2>
+      <p class="mb-4 text-sm text-muted">بتظهر كخيار «الضريبة الافتراضية» وقت إنشاء إذن صرف (غالبًا 14%). المستند بيحتفظ بالنسبة اللي اتحفظ بيها حتى لو غيّرتها بعد كده. سيبها فاضية لو مش عايز نسبة افتراضية.</p>
+      <form class="flex flex-wrap items-start gap-3" @submit.prevent="saveTaxRate()" novalidate>
+        <div class="min-w-0 flex-1 basis-48"><input type="number" class="input" min="0" max="100" step="0.01" inputmode="decimal" placeholder="مثلًا 14" x-model="taxRate.value" aria-label="نسبة الضريبة الافتراضية %">
+          <p class="field-err" x-show="taxRate.error" x-text="taxRate.error"></p></div>
+        <button type="submit" class="btn btn-primary" :disabled="taxRate.saving"><i class="fa-solid fa-spinner animate-spin" x-show="taxRate.saving"></i>حفظ</button>
+      </form>
+    </section>
+
     <!-- بيانات الشركة (أدمن بس): بتظهر في المستندات المطبوعة -->
     <section class="card card-pad" x-show="canCompany" x-cloak>
       <h2 class="mb-1 flex items-center gap-2 text-base font-bold"><i class="fa-solid fa-building text-brand-500"></i>بيانات الشركة</h2>

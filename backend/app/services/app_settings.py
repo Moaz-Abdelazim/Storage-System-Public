@@ -1,6 +1,7 @@
 """إعدادات التطبيق (key/value) في جدول app_settings + التحقق من PUBLIC_BASE_URL (HTTPS فقط، من غير path/query)."""
 import os
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -12,6 +13,7 @@ from ..timezone_utils import now_cairo
 
 PUBLIC_URL_KEY = "public_base_url"
 SETUP_DONE_KEY = "setup_completed"
+DEFAULT_TAX_KEY = "default_tax_rate"  # نسبة الضريبة الافتراضية % لإذن الصرف (غالبًا 14). مفيش قيمة = مفيش افتراضي
 
 
 def normalize_public_base_url(raw: Optional[str]) -> str:
@@ -35,6 +37,31 @@ def normalize_public_base_url(raw: Optional[str]) -> str:
         raise HTTPException(status_code=400, detail="العنوان العام لازم يكون دومين بس بدون مسار أو بارامترات (مثال: https://stock.example.com)")
     host = u.hostname.lower()
     return f"https://{host}:{port}" if port else f"https://{host}"
+
+
+def normalize_tax_rate(raw) -> Optional[str]:
+    """نسبة % بين 0 و100 (لحد خانتين). فاضي أو 0 = مفيش نسبة افتراضية (None). بيرجّع نص متخزّن زي "14" أو "14.5"."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        rate = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        raise HTTPException(status_code=400, detail="نسبة الضريبة غير صالحة")
+    if not rate.is_finite() or rate < 0 or rate > 100:
+        raise HTTPException(status_code=400, detail="نسبة الضريبة لازم تكون بين 0 و100")
+    rate = rate.quantize(Decimal("0.01"))
+    if rate == 0:
+        return None
+    return format(rate.normalize(), "f")
+
+
+def default_tax_rate(db: Session) -> Optional[float]:
+    """النسبة الافتراضية الحالية (%) أو None."""
+    raw = get_setting(db, DEFAULT_TAX_KEY)
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return None
 
 
 def get_setting(db: Session, key: str) -> Optional[str]:

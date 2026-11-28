@@ -14,7 +14,7 @@ from ..display_utils import format_user_display
 from ..location_utils import LocationIndex, lock_products, resolve_receiving_location, transfer_to_dict
 from ..money import q3
 from ..query_helpers import contains, end_exclusive, invoice_totals, movement_invoice, parse_dt, valid_invoice
-from ..services import inventory
+from ..services import app_settings, inventory
 from ..services.audit import audit
 from ..timezone_utils import now_cairo
 
@@ -132,6 +132,19 @@ def _out_invoice_to_out(inv: models.StockOutInvoice, items_limit: Optional[int] 
 
 
 # ---------- أدوات مشتركة ----------
+def _resolve_default_tax(db: Session, payload) -> None:
+    """tax_type="default" بيتحوّل **هنا** (قبل فحص الصلاحية) لنسبة % ثابتة على الـ payload: الصلاحية بتتفحص على القيمة الفعلية، والمستند بيحتفظ
+    بالنسبة اللي اتحفظت وقتها حتى لو الإعداد اتغيّر بعد كده. من غير نسبة متضبطة = 400."""
+    if payload.tax_type != "default":
+        return
+    if payload.tax_value is not None:
+        raise HTTPException(status_code=400, detail="الضريبة الافتراضية مفيهاش قيمة تتبعت (tax_value)")
+    rate = app_settings.default_tax_rate(db)
+    if rate is None:
+        raise HTTPException(status_code=400, detail="مفيش نسبة ضريبة افتراضية متضبطة (من الإعدادات)")
+    payload.tax_type, payload.tax_value = "percent", rate
+
+
 def _check_discount_permission(user: models.User, payload) -> None:
     """خصم أو ضريبة فعّالة (قيمة > 0) على إذن الصرف محتاجة stock_out.discount."""
     has_discount = bool(payload.discount_type) and (payload.discount_value or 0) > 0
@@ -393,6 +406,7 @@ def add_stock_out(
         raise HTTPException(status_code=400, detail="لازم تضيف منتج واحد على الأقل في المستند")
     _need(current_user, OUT_CREATE_PERM[payload.status])
     _check_items_basic(payload.items)
+    _resolve_default_tax(db, payload)
     _check_discount_permission(current_user, payload)
     _check_recipient(db, payload.recipient_id)
     status = payload.status
@@ -451,6 +465,7 @@ def update_stock_out(
     if not payload.items:
         raise HTTPException(status_code=400, detail="لازم تضيف منتج واحد على الأقل في المستند")
     _check_items_basic(payload.items)
+    _resolve_default_tax(db, payload)
     _check_discount_permission(current_user, payload)
     _check_recipient(db, payload.recipient_id)
 

@@ -17,6 +17,7 @@ document.addEventListener("alpine:init", () => {
     pw: { current: "", next: "", confirm: "", saving: false, error: "" },
     // بيانات الشركة (للأدمن): الاسم + رقمين + اللوجو. بتظهر في المستندات المطبوعة
     publicUrl: { value: "", source: "none", saving: false, error: "" },
+    taxRate: { value: "", saving: false, error: "" },
     company: { name: "", phone1: "", phone2: "", has_logo: false, logo_version: null, saving: false, error: "", logoBusy: false },
     busy: "", file: null, drag: false, importing: false, result: null, replaceImages: false,
     exports: [
@@ -79,6 +80,18 @@ document.addEventListener("alpine:init", () => {
     async loadPublicUrl() {
       try { const r = await api.get("/api/settings/public-url"); this.publicUrl.value = r.public_base_url || ""; this.publicUrl.source = r.source; } catch (e) { this.publicUrl.error = errMsg(e); }
     },
+    async loadTaxRate() {
+      try { const r = await api.get("/api/settings/default-tax-rate"); this.taxRate.value = r.default_tax_rate ?? ""; } catch (e) { this.taxRate.error = errMsg(e); }
+    },
+    async saveTaxRate() {
+      const t = this.taxRate; t.error = ""; t.saving = true;
+      try {
+        const v = t.value === "" || t.value === null ? null : Number(t.value);
+        if (v !== null && (!Number.isFinite(v) || v < 0 || v > 100)) { t.error = "النسبة لازم تكون بين 0 و100"; return; }
+        const r = await api.put("/api/settings/default-tax-rate", { default_tax_rate: v });
+        t.value = r.default_tax_rate ?? ""; toast(r.default_tax_rate ? `النسبة الافتراضية ${r.default_tax_rate}%` : "اتمسحت النسبة الافتراضية");
+      } catch (e) { t.error = errMsg(e); } finally { t.saving = false; }
+    },
     async savePublicUrl() {
       const u = this.publicUrl; u.error = ""; u.saving = true;
       try {
@@ -96,7 +109,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     init() {
-      if (this.canCompany) { this.loadCompany(); this.loadPublicUrl(); }
+      if (this.canCompany) { this.loadCompany(); this.loadPublicUrl(); this.loadTaxRate(); }
       window.addEventListener("app-user", (e) => { this.user = e.detail; });
       window.addEventListener("app-theme", (e) => { if (this.theme !== "auto") this.theme = e.detail.dark ? "dark" : "light"; });
       if (location.hash === "#import") this.$nextTick(() => document.getElementById("import")?.scrollIntoView({ behavior: "smooth" }));

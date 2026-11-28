@@ -335,6 +335,8 @@ _add("/api/stocktakes", {
 _add("/api/settings", {
     "GET /public-url": (ALL, ("settings.company",)),
     "PUT /public-url": (ALL, ("settings.company",)),
+    "GET /default-tax-rate": (ANY, OUT_CREATE + ("settings.company",)),
+    "PUT /default-tax-rate": (ALL, ("settings.company",)),
 })
 
 ENDPOINT_PERMS["GET /api/setup/status"] = (P, ())
