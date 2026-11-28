@@ -2,22 +2,33 @@
 الجرد الدوري. الدورة: draft (إنشاء + لقطة بالأرصدة) ← counting (إدخال/استيراد الكميات المعدودة) ← review (مراجعة الفروقات)
 ← approved (التسوية الفعلية). أو cancelled. التسوية بتحصل وقت الاعتماد بس.
 
-قواعد:
-- لقطة النظام (system_qty) بتتاخد وقت الإنشاء. وقت الاعتماد بنطبّق الفرق (المعدود - لقطة النظام) على **الرصيد الحالي** للمكان،
-  فالحركات اللي حصلت أثناء العدّ (وارد/صادر/نقل) ما بتضيعش. أي سطر لسه ماتعدّش (counted_qty = NULL) بيتساب زي ما هو.
-- الرصيد الجديد مينفعش يبقى سالب ولا أقل من المحجوز في المكان (409 برسالة فيها كل الأسطر المتأثرة، ومفيش حاجة بتتغيّر).
-- الاعتماد ذرّي: UPDATE ... WHERE status='review' (rowcount=1 وإلا 409) فمفيش اعتماد مزدوج، وكل شيء في transaction واحدة.
-- كل سطر فيه فرق بيعمل QuantityAdjustment مستقل (منتج + موقع + رصيد قبل/بعد + الفرق + القيمة بسعر البيع وقت اللقطة + رقم الجلسة + المستخدم
-  + السبب "جرد #id") + سجل تدقيق. القيم المالية بتظهر بـ finance.view بس.
+الجرد مع استمرار الحركة (migration 0005 + سجل حركات المخزون stock_movements):
+- لقطة النظام (system_qty) بتتاخد وقت الإنشاء مع seq بتاع كل (منتج + مكان) في نفس الـ statement (snapshot_seq).
+- كل سطر بيتسجّل له **وقت العد الفعلي** (cutoff_seq): آخر حركة اتحسبت قبل العد. الوقت إما لحظة الحفظ (الدقيق: seq بيتقرا وقتها)،
+  أو وقت معلن من المستخدم (declared_count_at: Excel أو إدخال متأخر) وبيتحوّل لـ seq من وقت الحركات.
+- المتوقع وقت العد (expected_qty) = لقطة الجرد + الحركات لحد الـ cutoff (حركات قبل العد بتحدّث الكمية الأصلية المتوقعة).
+- فرق الجرد = المعدود - المتوقع وقت العد. وقت الاعتماد بنطبّق الفرق ده على **الرصيد الحالي** للمكان: حركات بعد العد (بيع، وارد،
+  نقل، إلغاء) بتفضل محفوظة والرصيد النهائي المتوقع = الرصيد الحالي + الفرق.
+- الصفحة بتعرض ملخصًا بدل تفاصيل كل حركة: الوارد/الصادر قبل العد وبعده، الكمية الأصلية، المعدودة، والرصيد النهائي المتوقع.
+- تعديل عدد موجود لازم يحدّد نوعه: correction (تصحيح كتابة: العدد بس، وقت العد والمتوقع زي ما هم) أو recount (إعادة عد فعلية: وقت جديد).
+- سطر مشكوك فيه مبيتعتمدش وبيفضل معلّق للمراجعة (state=review + reason): وقت العد مجهول (استيراد Excel من غير وقت)، سطر من جلسة قديمة
+  (من قبل migration 0005) محتاج إعادة عد، حركة في ±10 دقايق من وقت العد المعلن، أو تسوية هتخلّي الرصيد سالب أو أقل من المحجوز.
+- الاعتماد جزئي: السطور السليمة بتتسوّى (approved_at) وبتتقفل، والمشكوك فيها بتفضل معلّقة والجلسة بتفضل review. لو مفيش سطر سليم
+  والباقي معلّق = 409 (ومفيش حاجة بتتغيّر). لما مفيش سطور معلّقة الجلسة بتتحوّل approved.
+- الاعتماد ذرّي: بنمسك صف الجلسة بـ UPDATE ... WHERE status='review' (rowcount=1 وإلا 409) فمفيش اعتماد متزامن، وكل شيء في
+  transaction واحدة. كل سطر فيه فرق بيعمل QuantityAdjustment مستقل + سجل تدقيق. القيم المالية بتظهر بـ finance.view بس.
 """
 import io
-from typing import List, Optional
+from collections import defaultdict
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import List, Literal, Optional
 
 import pandas as pd
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, insert, update
+from sqlalchemy import and_, case, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from .. import auth, models, permissions
@@ -27,7 +38,7 @@ from ..money import q3
 from ..query_helpers import contains, page_args, paged
 from ..services import inventory
 from ..services.audit import audit
-from ..timezone_utils import now_cairo
+from ..timezone_utils import CAIRO_TZ, now_cairo
 from . import excel_io
 
 router = APIRouter(prefix="/api/stocktakes", tags=["Stocktake"])
@@ -37,6 +48,16 @@ MAX_COUNTS_PER_CALL = 1000
 EDITABLE = ("draft", "counting")
 STATUS_LABEL = {"draft": "مسودة", "counting": "جاري العدّ", "review": "مراجعة", "approved": "معتمد", "cancelled": "ملغي"}
 S, SL = models.Stocktake, models.StocktakeLine
+M, C, PL = models.StockMovement, models.StockCursor, models.ProductLocation
+NO_LIMIT = 2_147_483_647
+COUNT_TIME_SLACK = timedelta(minutes=10)  # حركة في ±المدة دي من وقت العد المعلن = وقت العد مشكوك فيه: السطر يتعلّق ويطلب إعادة عد
+REASON_TEXT = {
+    "no_count_time": "وقت العد غير محدد (استيراد من Excel من غير وقت): حدّد وقت العد أو أعد العد",
+    "legacy_snapshot": "سطر من جلسة اتفتحت قبل التحديث: أعد العد",
+    "movement_near_count_time": "في حركة قريبة (±10 دقايق) من وقت العد المعلن: أعد العد",
+    "negative_result": "التسوية هتخلّي الرصيد سالب",
+    "below_reserved": "التسوية هتنزّل الرصيد تحت المحجوز",
+}
 
 
 class StocktakeCreate(BaseModel):
@@ -52,6 +73,8 @@ class CancelIn(BaseModel):
 class CountIn(BaseModel):
     line_id: int
     counted_qty: Optional[float] = Field(default=None, ge=0, le=1e9)
+    kind: Optional[Literal["correction", "recount"]] = None  # لازم لو السطر معدود بالفعل: تصحيح كتابة أو إعادة عد فعلية
+    declared_count_at: Optional[datetime] = None  # وقت العد الفعلي لو مختلف عن لحظة الحفظ (توقيت القاهرة لو من غير منطقة زمنية)
 
 
 class CountsIn(BaseModel):
@@ -86,22 +109,184 @@ def _transition(db: Session, st: models.Stocktake, allowed: tuple, new: str, **e
     db.refresh(st)
 
 
+def _baseline(db: Session, product_id: int, location_id: int):
+    """(الرصيد، seq) لمكان في statement واحد: الرصيد والعدّاد من نفس الـ snapshot (بيتغيّروا في نفس الـ transaction)، فمفيش حركة بتتحسب مرتين."""
+    qty_sq = select(PL.quantity).where(PL.product_id == product_id, PL.location_id == location_id).scalar_subquery()
+    seq_sq = select(C.seq).where(C.product_id == product_id, C.location_id == location_id).scalar_subquery()
+    qty, seq = db.execute(select(func.coalesce(qty_sq, 0), func.coalesce(seq_sq, 0))).one()
+    return float(qty), int(seq)
+
+
+def _declared(st: models.Stocktake, dt: datetime) -> datetime:
+    """وقت العد المعلن: لازم يكون بعد فتح الجلسة ومش في المستقبل. من غير منطقة زمنية = توقيت القاهرة."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(CAIRO_TZ).replace(tzinfo=None)
+    if st.created_at and dt < st.created_at:
+        raise HTTPException(status_code=400, detail="وقت العد لازم يكون بعد فتح جلسة الجرد")
+    if dt > now_cairo() + timedelta(minutes=1):
+        raise HTTPException(status_code=400, detail="وقت العد مينفعش يكون في المستقبل")
+    return dt
+
+
+def _ledger_expected(db: Session, lines: List[models.StocktakeLine], declared_at: Optional[datetime]) -> dict:
+    """لكل سطر (ليه snapshot_seq): (cutoff_seq، المتوقع وقت العد) = لقطة الجرد + مجموع الحركات بعد اللقطة لحد الـ cutoff.
+    من غير وقت معلن: كل الحركات المسجّلة لحد دلوقتي. بوقت معلن: الحركات اللي created_at بتاعها <= الوقت ده بس. statement واحد = قراءة متسقة."""
+    out, by_id = {}, {l.id: l for l in lines}
+    ids = list(by_id)
+    for k in range(0, len(ids), 500):
+        conds = [M.product_id == SL.product_id, M.location_id == SL.location_id, M.seq > SL.snapshot_seq]
+        if declared_at is not None:
+            conds.append(M.created_at <= declared_at)
+        rows = db.execute(
+            select(SL.id, func.coalesce(func.max(M.seq), SL.snapshot_seq), func.coalesce(func.sum(M.delta), 0))
+            .select_from(SL).outerjoin(M, and_(*conds)).where(SL.id.in_(ids[k:k + 500])).group_by(SL.id, SL.snapshot_seq)
+        ).all()
+        for lid, cut, total in rows:
+            out[lid] = (int(cut), float(q3(by_id[lid].system_qty + float(total))))
+    return out
+
+
+def _stamp(db: Session, lines: List[models.StocktakeLine], declared_at: Optional[datetime], now: datetime) -> None:
+    """بيسجّل وقت العد والـ cutoff والمتوقع لسطور اتعدّت. السطر القديم (من غير snapshot_seq) بيتأسس من جديد على رصيد اللحظة دي."""
+    fresh = [l for l in lines if l.snapshot_seq is not None]
+    for l in lines:
+        if l.snapshot_seq is None:
+            qty, seq = _baseline(db, l.product_id, l.location_id)
+            l.system_qty, l.snapshot_seq = qty, seq
+            l.cutoff_seq, l.expected_qty = seq, float(q3(qty))
+            l.counted_at, l.declared_count_at, l.count_source = now, None, "app"
+    if fresh:
+        res = _ledger_expected(db, fresh, declared_at)
+        for l in fresh:
+            l.cutoff_seq, l.expected_qty = res[l.id]
+            l.counted_at, l.declared_count_at = now, declared_at
+            l.count_source = "declared" if declared_at else "app"
+
+
+def _mark_no_time(l: models.StocktakeLine, now: datetime) -> None:
+    """عدد من غير وقت عد (استيراد Excel): بيتحفظ لكن مفيش cutoff ولا متوقع: السطر معلّق لحد ما الوقت يتحدد أو يتعاد العد."""
+    l.counted_at, l.declared_count_at, l.count_source, l.cutoff_seq, l.expected_qty = now, None, "excel", None, None
+
+
+def _clear_count(l: models.StocktakeLine) -> None:
+    l.counted_qty = l.counted_at = l.declared_count_at = l.count_source = l.cutoff_seq = l.expected_qty = None
+
+
+def _movement_aggregates(db: Session, ids: List[int]) -> dict:
+    """وارد/صادر قبل العد وبعده لكل سطر (statement واحد). سطر من غير cutoff: كل الحركات بعد اللقطة بتتحسب "قبل" (= منذ فتح الجلسة)."""
+    if not ids:
+        return {}
+    cut = func.coalesce(SL.cutoff_seq, NO_LIMIT)
+
+    def total(cond):
+        return func.coalesce(func.sum(case((cond, M.delta), else_=0)), 0)
+
+    rows = db.execute(
+        select(SL.id, total(and_(M.seq <= cut, M.delta > 0)), total(and_(M.seq <= cut, M.delta < 0)),
+               total(and_(M.seq > cut, M.delta > 0)), total(and_(M.seq > cut, M.delta < 0)))
+        .select_from(SL)
+        .outerjoin(M, and_(M.product_id == SL.product_id, M.location_id == SL.location_id, M.seq > func.coalesce(SL.snapshot_seq, NO_LIMIT)))
+        .where(SL.id.in_(ids)).group_by(SL.id)
+    ).all()
+    return {r[0]: (round(abs(float(r[1])), 3), round(abs(float(r[2])), 3), round(abs(float(r[3])), 3), round(abs(float(r[4])), 3)) for r in rows}
+
+
+def _balances(db: Session, lines: List[models.StocktakeLine]) -> dict:
+    """الرصيد الحالي والمحجوز لكل (منتج، مكان) للعرض (من غير قفل)."""
+    pids = sorted({l.product_id for l in lines})
+    out = {}
+    for k in range(0, len(pids), 500):
+        for pid, lid, qty, reserved in db.query(PL.product_id, PL.location_id, PL.quantity, PL.reserved).filter(PL.product_id.in_(pids[k:k + 500])).all():
+            out[(pid, lid)] = (q3(qty), q3(reserved))
+    return out
+
+
+def _near_count_time(db: Session, lines: List[models.StocktakeLine]) -> set:
+    """أسطر وقت العد المعلن بتاعها فيه حركة جنبه (±COUNT_TIME_SLACK): الوقت مش كفاية يحدد هل الحركة قبل العد ولا بعده."""
+    declared = [l for l in lines if l.declared_count_at is not None and l.snapshot_seq is not None and l.approved_at is None]
+    if not declared:
+        return set()
+    lo = min(l.declared_count_at for l in declared) - COUNT_TIME_SLACK
+    hi = max(l.declared_count_at for l in declared) + COUNT_TIME_SLACK
+    by_key = defaultdict(list)
+    for l in declared:
+        by_key[(l.product_id, l.location_id)].append(l)
+    pids, near = sorted({l.product_id for l in declared}), set()
+    for k in range(0, len(pids), 500):
+        for pid, lid, seq, at in db.execute(select(M.product_id, M.location_id, M.seq, M.created_at).where(
+                M.product_id.in_(pids[k:k + 500]), M.created_at >= lo, M.created_at <= hi)).all():
+            for l in by_key.get((pid, lid), ()):
+                if seq > l.snapshot_seq and abs(at - l.declared_count_at) <= COUNT_TIME_SLACK:
+                    near.add(l.id)
+    return near
+
+
+def _classify(l: models.StocktakeLine, cur: Decimal, reserved: Decimal, near: bool):
+    """(الحالة، السبب، الفرق، الرصيد النهائي المتوقع). الفرق = المعدود - المتوقع وقت العد. النهائي = الرصيد الحالي + الفرق."""
+    if l.approved_at is not None:
+        diff = None if l.expected_qty is None else q3(l.counted_qty) - q3(l.expected_qty)
+        return "settled", None, diff, (None if l.final_qty is None else q3(l.final_qty))
+    if l.counted_qty is None:
+        return "uncounted", None, None, None
+    if l.snapshot_seq is None:
+        return "review", "legacy_snapshot", None, None
+    if l.cutoff_seq is None or l.expected_qty is None:
+        return "review", "no_count_time", None, None
+    diff = q3(l.counted_qty) - q3(l.expected_qty)
+    target = cur + diff
+    if near:
+        return "review", "movement_near_count_time", diff, target
+    if target < 0:
+        return "review", "negative_result", diff, target
+    if target < reserved:
+        return "review", "below_reserved", diff, target
+    return "ready", None, diff, target
+
+
+def _problem_text(name, code, reason, cur, diff, target, reserved) -> str:
+    if reason == "negative_result":
+        return f"({name}) في {code}: الرصيد الحالي {float(cur):g} والفرق {float(diff):+g} هيخلّيه سالب"
+    if reason == "below_reserved":
+        return f"({name}) في {code}: الرصيد الجديد {float(target):g} أقل من المحجوز {float(reserved):g}"
+    return f"({name}) في {code}: {REASON_TEXT.get(reason, reason)}"
+
+
+def _note(unit: Optional[str], timed: bool, in_b: float, out_b: float, in_a: float, out_a: float) -> Optional[str]:
+    """ملخص الحركات (مش تفاصيل كل حركة): «الوارد قبل العد: 5 قطع، الصادر بعد العد: 3 قطع»."""
+    u = unit or "قطع"
+    parts = []
+    if timed:
+        for label, v in (("الوارد قبل العد", in_b), ("الصادر قبل العد", out_b), ("الوارد بعد العد", in_a), ("الصادر بعد العد", out_a)):
+            if v:
+                parts.append(f"{label}: {v:g} {u}")
+    else:
+        for label, v in (("الوارد منذ فتح الجلسة", in_b), ("الصادر منذ فتح الجلسة", out_b)):
+            if v:
+                parts.append(f"{label}: {v:g} {u}")
+    return "، ".join(parts) or None
+
+
 def _summary(db: Session, st_id: int, show_value: bool) -> dict:
     base = (SL.stocktake_id == st_id,)
-    diff = SL.counted_qty - SL.system_qty
+    exp = case((SL.snapshot_seq.is_(None), SL.system_qty), else_=SL.expected_qty)  # سطر قديم: المقارنة باللقطة (للعرض بس)
+    diff = SL.counted_qty - exp  # NULL لو المتوقع مجهول (وقت العد مش محدد): بيتتجاهل في المجاميع
     counted_ok = SL.counted_qty.isnot(None)
+    known = (counted_ok, exp.isnot(None))
     total = db.query(func.count(SL.id)).filter(*base).scalar() or 0
     counted = db.query(func.count(SL.id)).filter(*base, counted_ok).scalar() or 0
-    diff_lines = db.query(func.count(SL.id)).filter(*base, counted_ok, SL.counted_qty != SL.system_qty).scalar() or 0
+    diff_lines = db.query(func.count(SL.id)).filter(*base, *known, SL.counted_qty != exp).scalar() or 0
     net, net_value = db.query(
         func.coalesce(func.sum(diff), 0), func.coalesce(func.sum(diff * func.coalesce(SL.unit_price, 0)), 0)
-    ).filter(*base, counted_ok).first()
-    surplus = db.query(func.coalesce(func.sum(diff), 0)).filter(*base, counted_ok, diff > 0).scalar() or 0
-    shortage = db.query(func.coalesce(func.sum(-diff), 0)).filter(*base, counted_ok, diff < 0).scalar() or 0
+    ).filter(*base, *known).first()
+    surplus = db.query(func.coalesce(func.sum(diff), 0)).filter(*base, *known, diff > 0).scalar() or 0
+    shortage = db.query(func.coalesce(func.sum(-diff), 0)).filter(*base, *known, diff < 0).scalar() or 0
+    settled = db.query(func.count(SL.id)).filter(*base, SL.approved_at.isnot(None)).scalar() or 0
+    needs_time = db.query(func.count(SL.id)).filter(*base, counted_ok, SL.approved_at.is_(None), (SL.snapshot_seq.is_(None)) | (SL.cutoff_seq.is_(None))).scalar() or 0
     return {
         "lines_total": int(total), "counted": int(counted), "uncounted": int(total) - int(counted), "diff_lines": int(diff_lines),
         "surplus_qty": round(float(surplus), 3), "shortage_qty": round(float(shortage), 3), "net_qty": round(float(net or 0), 3),
         "net_value": round(float(net_value or 0), 2) if show_value else None,  # بأسعار البيع وقت إنشاء الجرد
+        "settled": int(settled), "needs_count_time": int(needs_time),
     }
 
 
@@ -135,9 +320,10 @@ def create_stocktake(
     if payload.location_id and payload.location_id not in idx.locations:
         raise HTTPException(status_code=404, detail="الموقع مش موجود")
     scope = idx.scope_ids(payload.warehouse_id, payload.location_id)
-    PL, P = models.ProductLocation, models.Product
+    P = models.Product
+    seq_sq = select(C.seq).where(C.product_id == PL.product_id, C.location_id == PL.location_id).scalar_subquery()
     rows = (
-        db.query(PL.product_id, PL.location_id, PL.quantity, P.price, P.name)
+        db.query(PL.product_id, PL.location_id, PL.quantity, P.price, P.name, func.coalesce(seq_sq, 0))  # الرصيد والـ seq في statement واحد
         .join(P, P.id == PL.product_id)
         .filter(PL.location_id.in_(scope), PL.quantity > 0)
         .all()
@@ -151,7 +337,7 @@ def create_stocktake(
     db.flush()
     if rows:
         db.execute(insert(SL), [
-            {"stocktake_id": st.id, "product_id": r[0], "location_id": r[1], "system_qty": r[2], "counted_qty": None, "unit_price": r[3]}
+            {"stocktake_id": st.id, "product_id": r[0], "location_id": r[1], "system_qty": r[2], "counted_qty": None, "unit_price": r[3], "snapshot_seq": int(r[5])}
             for r in rows
         ])
     audit(db, current_user, "stocktake", st.id, "create", {"scope": _header(st, idx)["scope"], "lines": len(rows)})
@@ -195,22 +381,47 @@ def get_stocktake(
     if search and search.strip():
         q = q.filter(contains(P.name, search) | contains(P.sku, search) | contains(P.barcode, search))
     if only_diff:
-        q = q.filter(SL.counted_qty.isnot(None), SL.counted_qty != SL.system_qty)
+        q = q.filter(SL.counted_qty.isnot(None), (SL.expected_qty.is_(None)) | (SL.counted_qty != SL.expected_qty))
     if only_uncounted:
         q = q.filter(SL.counted_qty.is_(None))
     pg, size = page_args(page, page_size, default=50, max_value=200)
     total = q.count()
     rows = q.order_by(SL.id).offset((pg - 1) * size).limit(size).all()
+    lines = [l for l, _ in rows]
+    agg = _movement_aggregates(db, [l.id for l in lines])
+    bal = _balances(db, lines)
+    near = _near_count_time(db, lines) if st.status in ("counting", "review", "draft") else set()
     items = []
     for line, p in rows:
-        diff = None if line.counted_qty is None else round(line.counted_qty - line.system_qty, 3)
+        cur, reserved = bal.get((line.product_id, line.location_id), (Decimal(0), Decimal(0)))
+        in_b, out_b, in_a, out_a = agg.get(line.id, (0.0, 0.0, 0.0, 0.0))
+        timed = line.counted_qty is not None and line.cutoff_seq is not None
+        if st.status in ("approved", "cancelled"):   # جلسة مقفولة: من غير تصنيف "مشكوك فيه" (ممكن تكون قديمة قبل migration 0005)
+            exp = line.expected_qty if line.expected_qty is not None else line.system_qty
+            diff = None if line.counted_qty is None else q3(line.counted_qty) - q3(exp)
+            state = "uncounted" if line.counted_qty is None else ("settled" if st.status == "approved" else "closed")
+            reason, final = None, (None if line.final_qty is None else q3(line.final_qty))
+        else:
+            state, reason, diff, final = _classify(line, cur, reserved, line.id in near)
+        if line.counted_qty is None and line.snapshot_seq is not None:
+            expected = float(q3(line.system_qty + in_b - out_b))          # لسه ماتعدّش: المتوقع دلوقتي (تقريبي لحد ما العد يتسجل)
+        else:
+            expected = None if line.expected_qty is None else float(q3(line.expected_qty))
+        fdiff = None if diff is None else float(diff)
         items.append({
             "line_id": line.id, "product_id": p.id, "product_name": p.name, "sku": p.sku, "barcode": p.barcode, "unit": p.unit,
             "location_id": line.location_id, "location_code": idx.full_code(line.location_id) if line.location_id in idx.locations else None,
-            "system_qty": line.system_qty, "counted_qty": line.counted_qty, "diff": diff,
-            "line_status": "uncounted" if diff is None else ("match" if diff == 0 else ("surplus" if diff > 0 else "shortage")),
+            "system_qty": line.system_qty, "counted_qty": line.counted_qty, "expected_qty": expected, "diff": fdiff,
+            "current_qty": float(cur), "final_qty": None if final is None else float(final),
+            "counted_at": line.declared_count_at or line.counted_at, "declared_count_at": line.declared_count_at,
+            "recorded_at": line.counted_at, "count_source": line.count_source,
+            "in_before_count": in_b, "out_before_count": out_b, "in_after_count": in_a, "out_after_count": out_a,
+            "moved_since_open": bool(in_b or out_b or in_a or out_a),
+            "movement_note": _note(p.unit, timed, in_b, out_b, in_a, out_a),
+            "state": state, "state_reason": reason, "state_reason_text": REASON_TEXT.get(reason), "approved_at": line.approved_at,
+            "line_status": "uncounted" if line.counted_qty is None else ("pending" if fdiff is None else ("match" if fdiff == 0 else ("surplus" if fdiff > 0 else "shortage"))),
             "unit_price": line.unit_price if show_value else None,
-            "diff_value": round(diff * (line.unit_price or 0), 2) if (diff is not None and show_value) else None,
+            "diff_value": round(fdiff * (line.unit_price or 0), 2) if (fdiff is not None and show_value) else None,
         })
     return paged(items, total, pg, size, stocktake=_header(st, idx), summary=_summary(db, st.id, show_value))
 
@@ -220,21 +431,50 @@ def set_counts(
     stocktake_id: int, payload: CountsIn,
     db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("stocktake.manage")),
 ):
-    """إدخال/تعديل الكميات المعدودة (دفعة حتى 1000 سطر). counted_qty=null يمسح العدّ. أول إدخال بيحوّل الحالة لـ counting."""
+    """
+    إدخال/تعديل الكميات المعدودة (دفعة حتى 1000 سطر). counted_qty=null يمسح العدّ. أول إدخال بيحوّل الحالة لـ counting.
+    كل عدّ بيتسجّل له وقت العد (cutoff) والمتوقع وقتها. سطر معدود بالفعل لازم kind: correction (تصحيح كتابة: العدد بس، الوقت والمتوقع ثابتين)
+    أو recount (إعادة عد فعلية: وقت ومتوقع جديدين). السطر اللي اتسوّى (اعتماد جزئي) مقفول (409).
+    """
     st = _get(db, stocktake_id)
     if st.status not in EDITABLE:
         raise HTTPException(status_code=409, detail="الجرد مقفول للتعديل (ارجعه للعدّ الأول)")
-    want = {c.line_id: c.counted_qty for c in payload.counts}
-    lines = {l.id: l for l in db.query(SL).filter(SL.stocktake_id == st.id, SL.id.in_(list(want))).all()} if want else {}
-    missing = [i for i in want if i not in lines]
+    entries = {c.line_id: c for c in payload.counts}
+    lines = {l.id: l for l in db.query(SL).filter(SL.stocktake_id == st.id, SL.id.in_(list(entries))).all()} if entries else {}
+    missing = [i for i in entries if i not in lines]
     if missing:
         raise HTTPException(status_code=400, detail=f"أسطر مش تابعة للجرد ده: {missing[:5]}")
-    for lid, qty in want.items():
-        lines[lid].counted_qty = None if qty is None else float(q3(qty))
-    if st.status == "draft" and want:
+    settled = [i for i in entries if lines[i].approved_at is not None]
+    if settled:
+        raise HTTPException(status_code=409, detail=f"السطور {settled[:5]} اتسوّت بالفعل ومينفعش تتعدّل")
+    existing = {i: lines[i].counted_qty is not None for i in entries}
+    need_kind = [i for i, c in entries.items() if c.counted_qty is not None and existing[i] and c.kind is None]
+    if need_kind:
+        raise HTTPException(status_code=400, detail=f"السطور {need_kind[:5]} معدودة بالفعل: حدّد نوع التعديل (kind): correction = تصحيح خطأ كتابة، recount = إعادة عد فعلية")
+    for i, c in entries.items():
+        if c.declared_count_at is not None and c.counted_qty is not None:
+            if existing[i] and c.kind == "correction":
+                raise HTTPException(status_code=400, detail=f"السطر {i}: تصحيح الكتابة مينفعش يغيّر وقت العد (استخدم recount)")
+            if lines[i].snapshot_seq is None:
+                raise HTTPException(status_code=400, detail=f"السطر {i} من جلسة قديمة: العد لازم يتسجل دلوقتي من غير وقت معلن")
+    declared = {i: _declared(st, c.declared_count_at) for i, c in entries.items() if c.declared_count_at is not None and c.counted_qty is not None}
+    now = now_cairo()
+    groups = defaultdict(list)
+    for i, c in entries.items():
+        l = lines[i]
+        if c.counted_qty is None:
+            _clear_count(l)
+            continue
+        l.counted_qty = float(q3(c.counted_qty))
+        if existing[i] and c.kind == "correction":
+            continue
+        groups[declared.get(i)].append(l)
+    for when, group in groups.items():
+        _stamp(db, group, when, now)
+    if st.status == "draft" and entries:
         st.status = "counting"
     db.commit()
-    return {"updated": len(want), "status": st.status}
+    return {"updated": len(entries), "status": st.status}
 
 
 @router.post("/{stocktake_id}/lines", status_code=201)
@@ -242,7 +482,8 @@ def add_line(
     stocktake_id: int, payload: LineIn,
     db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("stocktake.manage")),
 ):
-    """إضافة صنف لقيته في مكان من نطاق الجرد ومكنش ليه رصيد (رصيد النظام 0)."""
+    """إضافة صنف لقيته في مكان من نطاق الجرد ومكنش ليه سطر. الكمية الأصلية = رصيد المكان لحظة الإضافة (مع seq في نفس الـ statement)،
+    والعد بيتسجل في نفس اللحظة (المتوقع = الأصلية)، فمفيش حركة بتتحسب مرتين (مثلًا تحويل وصل المكان ده بعد فتح الجلسة)."""
     st = _get(db, stocktake_id)
     if st.status not in EDITABLE:
         raise HTTPException(status_code=409, detail="الجرد مقفول للتعديل")
@@ -257,8 +498,10 @@ def add_line(
         raise HTTPException(status_code=404, detail="المنتج مش موجود")
     if db.query(SL.id).filter(SL.stocktake_id == st.id, SL.product_id == p.id, SL.location_id == payload.location_id).first():
         raise HTTPException(status_code=409, detail="الصنف ده موجود بالفعل في الجرد في المكان ده")
-    line = SL(stocktake_id=st.id, product_id=p.id, location_id=payload.location_id, system_qty=0.0,
-              counted_qty=float(q3(payload.counted_qty)), unit_price=p.price)
+    qty, seq = _baseline(db, p.id, payload.location_id)
+    line = SL(stocktake_id=st.id, product_id=p.id, location_id=payload.location_id, system_qty=qty, snapshot_seq=seq,
+              counted_qty=float(q3(payload.counted_qty)), cutoff_seq=seq, expected_qty=float(q3(qty)),
+              counted_at=now_cairo(), count_source="app", unit_price=p.price)
     db.add(line)
     if st.status == "draft":
         st.status = "counting"
@@ -299,6 +542,8 @@ def cancel(
 ):
     """إلغاء الجلسة (مفيش أي تسوية بتحصل). سبب الإلغاء اختياري."""
     st = _get(db, stocktake_id)
+    if db.query(SL.id).filter(SL.stocktake_id == st.id, SL.approved_at.isnot(None)).first():
+        raise HTTPException(status_code=409, detail="في سطور اتسوّت بالفعل (اعتماد جزئي): مينفعش تتلغي الجلسة")
     reason = ((payload.reason if payload else None) or "").strip() or None
     _transition(db, st, ("draft", "counting", "review"), "cancelled", cancel_reason=reason,
                 cancelled_by_username=current_user.username, cancelled_at=now_cairo())
@@ -340,13 +585,23 @@ def export_sheet(
 
 @router.post("/{stocktake_id}/import")
 def import_counts(
-    stocktake_id: int, file: UploadFile = File(...),
+    stocktake_id: int, file: UploadFile = File(...), declared_count_at: Optional[str] = Form(None),
     db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("stocktake.manage")),
 ):
-    """استيراد الكميات المعدودة من كشف الجرد. أخطاء الصفوف بشكل {row, column, message}؛ الصفوف السليمة بتتحفظ."""
+    """
+    استيراد الكميات المعدودة من كشف الجرد. أخطاء الصفوف بشكل {row, column, message}؛ الصفوف السليمة بتتحفظ.
+    declared_count_at (اختياري): وقت العد الفعلي بتاع الورقة. وقت التصدير أو الاستيراد **مش** بيتحسب وقت عد تلقائيًا:
+    من غيره الأعداد بتتحفظ بس السطور بتفضل معلّقة للمراجعة (no_count_time) لحد ما الوقت يتحدد أو يتعاد العد في التطبيق.
+    """
     st = _get(db, stocktake_id)
     if st.status not in EDITABLE:
         raise HTTPException(status_code=409, detail="الجرد مقفول للتعديل")
+    declared_at = None
+    if declared_count_at and declared_count_at.strip():
+        try:
+            declared_at = _declared(st, datetime.fromisoformat(declared_count_at.strip()))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="وقت العد غير صالح (استخدم صيغة 2026-11-27T14:30)")
     if not (file.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="لازم الملف يكون Excel بصيغة .xlsx")
     content = file.file.read(excel_io.MAX_UPLOAD_BYTES + 1)
@@ -365,7 +620,7 @@ def import_counts(
     errors = excel_io._ImportErrors()
     lines = {l.id: l for l in db.query(SL).filter(SL.stocktake_id == st.id).all()}
     applied = 0
-    seen = set()
+    seen, to_stamp, no_time = set(), [], []
     for i, row in df.iterrows():
         rn = i + 2
         lid_raw, qty_raw = excel_io._clean(row.get("رقم السطر")), row.get("الكمية المعدودة")
@@ -391,11 +646,23 @@ def import_counts(
         if qty is None or qty < 0 or qty > 1e9:
             errors.add(rn, "الكمية المعدودة", "الكمية لازم تكون رقم صحيح وموجب")
             continue
-        line.counted_qty = float(q3(qty))
+        if line.approved_at is not None:
+            errors.add(rn, "رقم السطر", f"السطر ({lid}) اتسوّى بالفعل ومينفعش يتعدّل")
+            continue
+        if declared_at is not None and line.snapshot_seq is None:
+            errors.add(rn, "رقم السطر", f"السطر ({lid}) من جلسة قديمة: العد لازم يتسجل دلوقتي من غير وقت معلن")
+            continue
+        line.counted_qty = float(q3(qty))     # الاستيراد بيعتبر كل صف إعادة عد (من غير kind)
+        (to_stamp if declared_at is not None else no_time).append(line)
         applied += 1
+    now = now_cairo()
+    if to_stamp:
+        _stamp(db, to_stamp, declared_at, now)
+    for l in no_time:
+        _mark_no_time(l, now)
     if st.status == "draft" and applied:
         st.status = "counting"
-    audit(db, current_user, "stocktake", st.id, "import_counts", {"applied": applied, "errors": errors.total})
+    audit(db, current_user, "stocktake", st.id, "import_counts", {"applied": applied, "errors": errors.total, "declared": bool(declared_at)})
     db.commit()
     return {"applied": applied, "errors": errors.items, "errors_total": errors.total, "errors_truncated": errors.truncated, "status": st.status}
 
@@ -407,61 +674,74 @@ def approve(
     db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("stocktake.approve")),
 ):
     """
-    اعتماد الجرد وتسوية الأرصدة (set_location_quantity) في transaction واحدة. بيرفض (409) لو أي سطر هيخلّي الرصيد سالب أو أقل من
-    المحجوز، برسالة فيها كل الأسطر المتأثرة. الاعتماد المزدوج بيتمنع بشرط الحالة في الـ UPDATE نفسه.
+    اعتماد الجرد وتسوية الأرصدة (set_location_quantity) في transaction واحدة. **اعتماد جزئي**: السطور السليمة (state=ready) بتتسوّى وبتتقفل،
+    والمشكوك فيها (review + reason) بتفضل معلّقة والجلسة بتفضل review. التسوية = (المعدود - المتوقع وقت العد) على الرصيد الحالي المقفول،
+    فحركات بعد العد بتتحفظ. لو مفيش ولا سطر سليم والباقي معلّق: 409 برسالة فيها كل الأسباب ومفيش حاجة بتتغيّر.
+    الاعتماد المتزامن بيتمنع بقفل صف الجلسة (UPDATE ... WHERE status='review')، وسطر اتسوّى مرة مبيتسوّاش تاني.
     """
     def _tx():
         st = _get(db, stocktake_id)
-        uncounted = db.query(func.count(SL.id)).filter(SL.stocktake_id == st.id, SL.counted_qty.is_(None)).scalar() or 0
-        _transition(db, st, ("review",), "approved", approved_by_id=current_user.id,
-                    approved_by_username=current_user.username, approved_at=now_cairo())
-        changed = (
-            db.query(SL).filter(SL.stocktake_id == st.id, SL.counted_qty.isnot(None), SL.counted_qty != SL.system_qty)
-            .order_by(SL.product_id, SL.location_id).all()
-        )
-        lock_products(db, sorted({l.product_id for l in changed}))
-        plan, problems = [], []
-        names = {p.id: p.name for p in db.query(models.Product.id, models.Product.name).filter(
-            models.Product.id.in_({l.product_id for l in changed})).all()} if changed else {}
-        idx = LocationIndex(db)
-        for l in changed:
-            on_hand, reserved = inventory.location_balances(db, l.product_id, l.location_id)
-            target = on_hand + q3(l.counted_qty - l.system_qty)
-            code = idx.full_code(l.location_id) if l.location_id in idx.locations else str(l.location_id)
-            if target < 0:
-                problems.append(f"({names.get(l.product_id)}) في {code}: الرصيد الحالي {float(on_hand):g} والفرق {l.counted_qty - l.system_qty:+g} هيخلّيه سالب")
-            elif target < reserved:
-                problems.append(f"({names.get(l.product_id)}) في {code}: الرصيد الجديد {float(target):g} أقل من المحجوز {float(reserved):g}")
-            else:
-                plan.append((l, target, on_hand, code))
-        if problems:
+        # قفل الجلسة: أي اعتماد تاني بيستنى ويلاقي السطور اتسوّت. rowcount != 1 يعني الحالة مش review
+        res = db.execute(update(S).where(S.id == st.id, S.status == "review").values(status="review"), execution_options={"synchronize_session": False})
+        if res.rowcount != 1:
             db.rollback()
-            raise HTTPException(status_code=409, detail="مينفعش نعتمد الجرد: " + "؛ ".join(problems))
-        shortage = surplus = 0.0
+            current = db.query(S.status).filter(S.id == st.id).scalar()
+            if current == "approved":
+                raise HTTPException(status_code=409, detail=f"الجرد ده بالفعل ({STATUS_LABEL['approved']}) - مفيش حاجة اتطبقت تاني")
+            raise HTTPException(status_code=409, detail="حالة الجرد اتغيّرت - حدّث الصفحة وجرّب تاني")
         now = now_cairo()
-        for l, target, on_hand, code in plan:
-            inventory.set_location_quantity(db, l.product_id, l.location_id, target, kind="stocktake", ref=f"stocktake:{st.id}")
-            d = float(q3(l.counted_qty - l.system_qty))
-            surplus += max(d, 0)
-            shortage += max(-d, 0)
-            # سجل تدقيق مستقل لكل (منتج + موقع): الرصيد قبل/بعد في الموقع نفسه، والقيمة بسعر البيع المحفوظ وقت اللقطة
-            db.add(models.QuantityAdjustment(
-                product_id=l.product_id, old_quantity=float(on_hand), new_quantity=float(target), difference=d,
-                changed_by_id=current_user.id, changed_by_username=current_user.username,
-                reason=f"جرد #{st.id}", date=now,
-                location_id=l.location_id, location_code=code, stocktake_id=st.id,
-                unit_price=l.unit_price, value_difference=round(d * float(l.unit_price), 2) if l.unit_price is not None else None,
-            ))
-        audit(db, current_user, "stocktake", st.id, "approve",
-              {"lines_adjusted": len(plan), "uncounted_lines": int(uncounted),
+        uncounted = db.query(func.count(SL.id)).filter(SL.stocktake_id == st.id, SL.counted_qty.is_(None)).scalar() or 0
+        lines = (db.query(SL).filter(SL.stocktake_id == st.id, SL.counted_qty.isnot(None), SL.approved_at.is_(None))
+                 .order_by(SL.product_id, SL.location_id).all())
+        lock_products(db, sorted({l.product_id for l in lines}))
+        near = _near_count_time(db, lines)
+        names = {p.id: p.name for p in db.query(models.Product.id, models.Product.name).filter(
+            models.Product.id.in_({l.product_id for l in lines})).all()} if lines else {}
+        idx = LocationIndex(db)
+        ready, pending = [], []
+        for l in lines:
+            on_hand, reserved = inventory.location_balances(db, l.product_id, l.location_id)     # الرصيد الحالي (بقفل)
+            state, reason, diff, target = _classify(l, on_hand, reserved, l.id in near)
+            code = idx.full_code(l.location_id) if l.location_id in idx.locations else str(l.location_id)
+            if state == "ready":
+                ready.append((l, diff, target, on_hand, code))
+            else:
+                pending.append({"line_id": l.id, "product_id": l.product_id, "product_name": names.get(l.product_id), "location_code": code,
+                                "reason": reason, "reason_text": _problem_text(names.get(l.product_id), code, reason, on_hand, diff, target, reserved)})
+        if pending and not ready:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="مينفعش نعتمد الجرد: " + "؛ ".join(x["reason_text"] for x in pending))
+        shortage = surplus = 0.0
+        adjusted = 0
+        for l, diff, target, on_hand, code in ready:
+            if diff != 0:
+                inventory.set_location_quantity(db, l.product_id, l.location_id, target, kind="stocktake", ref=f"stocktake:{st.id}")
+                d = float(diff)
+                adjusted += 1
+                surplus += max(d, 0)
+                shortage += max(-d, 0)
+                # سجل تدقيق مستقل لكل (منتج + موقع): الرصيد قبل/بعد في الموقع نفسه، والقيمة بسعر البيع المحفوظ وقت اللقطة
+                db.add(models.QuantityAdjustment(
+                    product_id=l.product_id, old_quantity=float(on_hand), new_quantity=float(target), difference=d,
+                    changed_by_id=current_user.id, changed_by_username=current_user.username,
+                    reason=f"جرد #{st.id}", date=now,
+                    location_id=l.location_id, location_code=code, stocktake_id=st.id,
+                    unit_price=l.unit_price, value_difference=round(d * float(l.unit_price), 2) if l.unit_price is not None else None,
+                ))
+            l.approved_at, l.final_qty = now, float(target)
+        partial = bool(pending)
+        if not partial:
+            _transition(db, st, ("review",), "approved", approved_by_id=current_user.id, approved_by_username=current_user.username, approved_at=now)
+        audit(db, current_user, "stocktake", st.id, "approve_partial" if partial else "approve",
+              {"lines_adjusted": adjusted, "lines_settled": len(ready), "pending_lines": len(pending), "uncounted_lines": int(uncounted),
                "surplus_qty": round(surplus, 3), "shortage_qty": round(shortage, 3)})
         db.commit()
         db.refresh(st)
-        return st, len(plan), int(uncounted)
+        return st, adjusted, len(ready), int(uncounted), pending
 
-    st, adjusted, uncounted = inventory.with_retry(db, _tx)
-    return {"status": st.status, "approved_by": st.approved_by_username, "approved_at": st.approved_at,
-            "lines_adjusted": adjusted, "uncounted_lines": uncounted}
+    st, adjusted, settled, uncounted, pending = inventory.with_retry(db, _tx)
+    return {"status": st.status, "approved_by": st.approved_by_username, "approved_at": st.approved_at, "partial": bool(pending),
+            "lines_adjusted": adjusted, "lines_settled": settled, "uncounted_lines": uncounted, "pending_lines": pending}
 
 
 @router.get("/{stocktake_id}/adjustments")
