@@ -105,8 +105,8 @@
             <div class="flex gap-2"><select class="input w-36 shrink-0" x-model="discount.type" aria-label="نوع الخصم"><option value="amount">مبلغ (ج.م)</option><option value="percent">نسبة %</option></select>
               <input type="number" class="input" min="0" step="0.01" inputmode="decimal" x-model.number="discount.value" placeholder="0" aria-label="قيمة الخصم"></div></div>
           <div><label class="label">ضريبة % على (صافي القيمة بعد الخصم) (اختياري)</label>
-            <div class="flex gap-2"><span class="input grid w-36 shrink-0 place-items-center bg-soft text-muted">نسبة %</span>
-              <input type="number" class="input" min="0" max="100" step="0.01" inputmode="decimal" x-model.number="tax.value" placeholder="0" aria-label="نسبة الضريبة"></div></div>
+            <div class="flex gap-2"><select class="input w-44 shrink-0" x-model="taxMode" aria-label="نوع الضريبة"><option value="none">من غير ضريبة</option><option value="default" x-show="defaultTax" x-text="'الضريبة الافتراضية (' + defaultTax + '%)'"></option><option value="custom">نسبة %</option></select>
+              <input type="number" class="input" min="0" max="100" step="0.01" inputmode="decimal" x-model.number="tax.value" x-show="taxMode === 'custom'" x-cloak placeholder="0" aria-label="نسبة الضريبة"></div></div>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-4 rounded-b-2xl border-t border-line bg-soft/60 p-5">

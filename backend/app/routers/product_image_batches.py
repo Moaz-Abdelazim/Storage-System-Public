@@ -12,7 +12,7 @@ from .. import auth, models
 from ..database import get_db
 from ..rate_limit import limit_per_user
 from ..services import image_batches
-from ..services.image_batches import BatchError
+from ..services.image_batches import BatchConflict, BatchError, BatchNotFound
 from ..services.images import THUMB_NAME
 from ..services.media_store import get_store
 
@@ -34,6 +34,15 @@ def _load(token: str, user: models.User) -> dict:
         return image_batches.load_batch(token, user)
     except BatchError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+def _http_error(exc: BatchError) -> HTTPException:
+    """404 = الدفعة مش موجودة/انتهت، 409 = بتتطبق دلوقتي أو اتطبقت قبل كده (إعادة المحاولة بتترفض من غير تغيير)، 400 = مشكلة في الطلب."""
+    if isinstance(exc, BatchNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, BatchConflict):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/batches")
@@ -74,23 +83,26 @@ def batch_item_thumb(token: str, item_id: int, current_user: models.User = Depen
 
 @router.put("/batches/{token}/items/{item_id}")
 def assign_item(token: str, item_id: int, body: AssignBody, db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("products.edit"))):
-    meta = _load(token, current_user)
     try:
-        image_batches.assign(db, meta, item_id, body.product_id)
+        meta = image_batches.assign(db, current_user, token, item_id, body.product_id)
     except BatchError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise _http_error(exc)
     return image_batches.serialize(db, meta)
 
 
 @router.post("/batches/{token}/apply")
 def apply_batch(token: str, body: ApplyBody, db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("products.edit"))):
-    """بيربط الصور المطابقة بمنتجاتها وبينهي الدفعة (الصور غير المطابقة بتتمسح)."""
-    meta = _load(token, current_user)
-    return image_batches.apply(db, current_user, meta, body.replace_existing)
+    """بيربط الصور المطابقة بمنتجاتها وبينهي الدفعة (الصور غير المطابقة بتتمسح). 409 لو الدفعة بتتطبق دلوقتي أو اتطبقت قبل كده."""
+    try:
+        return image_batches.apply_batch(db, current_user, token, body.replace_existing)
+    except BatchError as exc:
+        raise _http_error(exc)
 
 
 @router.delete("/batches/{token}")
-def discard_batch(token: str, current_user: models.User = Depends(auth.require_permission("products.edit"))):
-    meta = _load(token, current_user)
-    image_batches.discard(meta)
+def discard_batch(token: str, db: Session = Depends(get_db), current_user: models.User = Depends(auth.require_permission("products.edit"))):
+    try:
+        image_batches.discard(db, current_user, token)
+    except BatchError as exc:
+        raise _http_error(exc)
     return {"discarded": True}

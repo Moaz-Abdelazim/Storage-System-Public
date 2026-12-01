@@ -327,7 +327,7 @@ def create_product(
         db.rollback()
         raise HTTPException(status_code=400, detail="الباركود أو الـ SKU ده مستخدم في منتج تاني")
     for loc_id, qty in loc_rows:
-        inventory.add_stock(db, product.id, loc_id, qty)
+        inventory.add_stock(db, product.id, loc_id, qty, ref=f"product_create:{product.id}")
     audit(db, current_user, "product", product.id, "create",
           {"name": product.name, "price": product.price, "initial_qty": float(sum(q for _l, q in loc_rows)) if loc_rows else 0})
     db.commit()
@@ -397,7 +397,7 @@ def set_product_locations(
 
     def _tx():
         lock_products(db, [product_id])
-        old_total, new_total = inventory.replace_locations(db, product_id, {lid: q3(q) for lid, q in wanted.items()})
+        old_total, new_total = inventory.replace_locations(db, product_id, {lid: q3(q) for lid, q in wanted.items()}, ref=f"product_edit:{product_id}")
         if new_total != old_total:
             db.add(models.QuantityAdjustment(
                 product_id=product_id, old_quantity=float(old_total), new_quantity=float(new_total),
@@ -434,7 +434,7 @@ def adjust_quantity(
     def _tx():
         lock_products(db, [product_id])
         old_total = inventory.product_total(db, product_id)
-        old_at_loc, new_at_loc = inventory.set_location_quantity(db, product_id, payload.location_id, payload.new_quantity)
+        old_at_loc, new_at_loc = inventory.set_location_quantity(db, product_id, payload.location_id, payload.new_quantity, ref=f"product_qty:{product_id}")
         new_total = inventory.product_total(db, product_id)
         reason = f"[{idx.full_code(payload.location_id)}] " + (payload.reason or "")
         db.add(models.QuantityAdjustment(

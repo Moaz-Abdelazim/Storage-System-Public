@@ -531,7 +531,7 @@ def import_products(
             lock_products(db, [product.id])
         # الأماكن اللي في الملف بس بتتغير (الباقي ما بيتلمسش)، والإجمالي بيتحدّث بالفرق جوه الـ service
         for loc_id, qty in sorted(entry["loc_rows"].items()):
-            inventory.set_location_quantity(db, product.id, loc_id, qty)
+            inventory.set_location_quantity(db, product.id, loc_id, qty, ref="excel_import")
         new_total = float(inventory.product_total(db, product.id))
         if old_total is None:
             stats["created"] += 1

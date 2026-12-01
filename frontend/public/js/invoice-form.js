@@ -20,7 +20,7 @@ function beep() {
 }
 const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
 const blankLine = (loc = null) => ({
-  key: ++lineKey, product: null, option: null, quantity: null, unit_price: null,
+  key: ++lineKey, product: null, option: null, quantity: null, unit_price: null, lastPrice: undefined,  // lastPrice (وارد): آخر سعر شراء للعرض (null = مفيش شراء سابق، undefined = لسه/مش متاح)
   location: loc, locData: null, locOptions: [], over: false,
 });
 
@@ -39,7 +39,7 @@ export function registerInvoice(name, kind) {
       // ---- خاص بالصادر: وضع المستند (عرض/حجز/صرف) + خصم (مبلغ أو %) + ضريبة (% فقط) + تعديل عرض أو حجز (stock-out.html#edit=ID) ----
       canDiscount: can("stock_out.discount"), canFinance: can("finance.view"),
       canQuote: can("stock_out.quote"), canReserve: can("stock_out.reserve"), canDirect: can("stock_out.create"), canComplete: can("stock_out.complete"),
-      finalize: can("stock_out.create") ? "completed" : "quote", discount: { type: "amount", value: null }, tax: { value: null },
+      finalize: can("stock_out.create") ? "completed" : "quote", discount: { type: "amount", value: null }, tax: { value: null }, taxMode: "none", defaultTax: null,  // taxMode: none | default (من الإعدادات) | custom
       editId: isIn ? 0 : Number(getQuery("edit")) || 0, editStatus: "", editLoading: false, editError: "",
       get modes() {
         return [
@@ -53,7 +53,15 @@ export function registerInvoice(name, kind) {
 
       scanCode: "", scanBusy: false,
 
-      init() { this.loadRecent(); if (this.editId) this.loadForEdit(); this.focusScan(); },
+      init() { this.loadRecent(); this.loadDefaultTax(); if (this.editId) this.loadForEdit(); this.focusScan(); },
+
+      // النسبة الافتراضية من الإعدادات (للصرف بس ولمن يقدر يحط ضريبة). فشل التحميل = الخيار مبيظهرش
+      async loadDefaultTax() {
+        if (isIn || !this.canDiscount) return;
+        try { const r = await api.get("/api/settings/default-tax-rate"); this.defaultTax = r.default_tax_rate || null; } catch (e) { this.defaultTax = null; }
+      },
+      // النسبة المستخدمة فعلًا في المعاينة: الافتراضية أو المكتوبة
+      get taxRate() { return this.taxMode === "default" ? Number(this.defaultTax) || 0 : this.taxMode === "custom" ? Number(this.tax.value) || 0 : 0; },
 
       focusScan() { this.$nextTick(() => this.$refs.scan && this.$refs.scan.focus()); },
 
@@ -88,6 +96,7 @@ export function registerInvoice(name, kind) {
         let line = this.lines.length === 1 && !this.lines[0].product ? this.lines[0] : null;  // السطر الفاضي الوحيد بيتستخدم
         if (!line) { this.addLine(); line = this.lines[this.lines.length - 1]; }
         line.option = option; line.product = p; line.quantity = 1; line.over = false;
+        if (isIn) this.fetchLastPrice(line);
         if (!isIn) {
           line.unit_price = p.price || 0;
           line.locOptions = locOptions;
@@ -121,13 +130,14 @@ export function registerInvoice(name, kind) {
       adjAmount(a, base) { const v = Number(a.value) || 0; return v > 0 ? round2(a.type === "percent" ? (base * v) / 100 : v) : 0; },
       get discountAmt() { return this.adjAmount(this.discount, this.subtotal); },
       get netAmt() { return round2(this.subtotal - this.discountAmt); },  // صافي قيمة الأصناف بعد الخصم
-      get taxAmt() { return this.adjAmount({ type: "percent", value: this.tax.value }, this.netAmt); },
+      get taxAmt() { return this.adjAmount({ type: "percent", value: this.taxRate }, this.netAmt); },
       get grandTotal() { return round2(this.netAmt + this.taxAmt); },
       adjPayload() {
         const out = {};
         const d = Number(this.discount.value) || 0, t = Number(this.tax.value) || 0;
         if (d > 0) { out.discount_type = this.discount.type; out.discount_value = d; }
-        if (t > 0) { out.tax_type = "percent"; out.tax_value = t; }  // الضريبة نسبة % فقط
+        if (this.taxMode === "default" && this.defaultTax) out.tax_type = "default";   // السيرفر بيحلّها لنسبة % ثابتة على المستند وقت الحفظ
+        else if (this.taxMode === "custom" && t > 0) { out.tax_type = "percent"; out.tax_value = t; }  // الضريبة نسبة % فقط
         return out;
       },
 
@@ -138,11 +148,20 @@ export function registerInvoice(name, kind) {
       },
       removeLine(i) { if (this.lines.length > 1) this.lines.splice(i, 1); },
 
+      // آخر سعر شراء للمنتج (للعرض بس: السيرفر هو اللي بيحطه عند الحفظ لو الخانة فاضية). تكلفة: لمن عنده finance.view بس
+      async fetchLastPrice(l) {
+        l.lastPrice = undefined;
+        if (!isIn || !this.canFinance || !l.product) return;
+        const pid = l.product.id;
+        try { const r = await api.get(`/api/stock/in/last-price/${pid}`); if (l.product && l.product.id === pid) l.lastPrice = r.last_purchase_price; } catch (e) { l.lastPrice = undefined; }
+      },
+
       async pickProduct(l, option) {
         l.option = option || null;
         l.product = option ? option.data : null;
         l.locOptions = []; l.locData = null; l.over = false;
-        if (!option) { if (!isIn) l.location = null; return; }
+        if (!option) { if (!isIn) l.location = null; l.lastPrice = undefined; return; }
+        if (isIn) this.fetchLastPrice(l);
         if (!isIn) {
           l.unit_price = l.product.price || 0;
           l.location = null;
@@ -241,7 +260,7 @@ export function registerInvoice(name, kind) {
           const d = await api.get(`/api/stock/out/${this.editId}/edit-data`);
           this.partyId = d.recipient_id; this.notes = d.notes || "";
           this.discount = { type: d.discount_type || "amount", value: d.discount_value };
-          this.tax = { value: d.tax_value }; this.editStatus = d.status;
+          this.tax = { value: d.tax_value }; this.taxMode = Number(d.tax_value) > 0 ? "custom" : "none"; this.editStatus = d.status;
           this.lines = d.lines.map((x) => {
             const product = { id: x.product_id, name: x.product_name, sku: x.sku, unit: x.unit, price: x.product_price, quantity: x.product_quantity };
             // x.locations[].quantity هنا = المتاح فعلاً (الفعلي - المحجوز + حجز المستند نفسه لو محجوز)

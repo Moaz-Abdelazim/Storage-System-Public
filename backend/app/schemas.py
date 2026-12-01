@@ -437,7 +437,7 @@ class StockOutInvoiceCreate(BaseModel):
     # الخصم نسبة أو مبلغ، والضريبة **نسبة % فقط**. الحساب والفاليديشن في الباك اند.
     discount_type: Optional[Literal["amount", "percent"]] = None
     discount_value: Optional[Num] = None
-    tax_type: Optional[Literal["percent"]] = None
+    tax_type: Optional[Literal["percent", "default"]] = None  # default = نسبة الضريبة الافتراضية من الإعدادات (بتتثبّت % على المستند وقت الحفظ)
     tax_value: Optional[Num] = None
     idempotency_key: Optional[str] = None
 
@@ -451,7 +451,7 @@ class StockOutInvoiceUpdate(BaseModel):
     items: List[StockOutItemCreate] = Field(max_length=500)
     discount_type: Optional[Literal["amount", "percent"]] = None
     discount_value: Optional[Num] = None
-    tax_type: Optional[Literal["percent"]] = None
+    tax_type: Optional[Literal["percent", "default"]] = None  # default = نسبة الضريبة الافتراضية من الإعدادات (بتتثبّت % على المستند وقت الحفظ)
     tax_value: Optional[Num] = None
 
 

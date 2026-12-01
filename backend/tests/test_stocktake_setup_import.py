@@ -60,7 +60,8 @@ def test_stocktake_adjustments_recorded(admin, db):
     assert (row.old_quantity, row.new_quantity, row.difference, row.reason) == (10, 4, -6, f"جرد #{st['id']}")
 
 
-def test_stocktake_approval_blocked_below_reserved_and_atomic(admin):
+def test_stocktake_approval_is_partial_when_a_line_would_drop_below_reserved(admin):
+    """قرار الاعتماد الجزئي: السطر اللي هيخلّي الرصيد أقل من المحجوز بيفضل معلّق (ومبيتلمسش)، والسطور السليمة بتتسوّى والجلسة بتفضل review."""
     wh, a, _b = _wh(admin)
     p = make_product(admin, "محجوز", locations=[(a["id"], 10)])
     q = make_product(admin, "عادي", locations=[(a["id"], 10)])
@@ -70,9 +71,19 @@ def test_stocktake_approval_blocked_below_reserved_and_atomic(admin):
     admin.post(f"/api/stocktakes/{st['id']}/submit")
     assert admin.post("/api/stock/out", json={"status": "reserved", "items": [{"product_id": p["id"], "quantity": 8, "location_id": a["id"]}]}).status_code == 200
     r = admin.post(f"/api/stocktakes/{st['id']}/approve")
-    assert r.status_code == 409 and "محجوز" in r.json()["detail"] and "المحجوز" in r.json()["detail"]
-    assert get_product(admin, q["id"])["quantity"] == 10 and get_product(admin, p["id"])["quantity"] == 10  # ولا حاجة اتغيرت
-    assert admin.get(f"/api/stocktakes/{st['id']}").json()["stocktake"]["status"] == "review"  # الحالة كمان رجعت
+    assert r.status_code == 200 and r.json()["partial"] is True and r.json()["lines_adjusted"] == 1
+    pend = r.json()["pending_lines"]
+    assert len(pend) == 1 and pend[0]["reason"] == "below_reserved" and "المحجوز" in pend[0]["reason_text"]
+    assert get_product(admin, q["id"])["quantity"] == 1 and get_product(admin, p["id"])["quantity"] == 10   # السليم اتسوّى والمعلّق ما اتلمسش
+    assert admin.get(f"/api/stocktakes/{st['id']}").json()["stocktake"]["status"] == "review"
+    # لو ده السطر الوحيد (مفيش سطر سليم): 409 ومفيش حاجة بتتغيّر
+    st2 = admin.post("/api/stocktakes", json={"warehouse_id": wh["id"]}).json()
+    only = next(l["line_id"] for l in _lines(admin, st2["id"])["items"] if l["product_name"] == "محجوز")
+    admin.put(f"/api/stocktakes/{st2['id']}/counts", json={"counts": [{"line_id": only, "counted_qty": 2}]})
+    admin.post(f"/api/stocktakes/{st2['id']}/submit")
+    r2 = admin.post(f"/api/stocktakes/{st2['id']}/approve")
+    assert r2.status_code == 409 and "المحجوز" in r2.json()["detail"]
+    assert get_product(admin, p["id"])["quantity"] == 10
 
 
 def test_stocktake_excel_roundtrip_and_errors(admin):

@@ -14,7 +14,7 @@ from ..display_utils import format_user_display
 from ..location_utils import LocationIndex, lock_products, resolve_receiving_location, transfer_to_dict
 from ..money import q3
 from ..query_helpers import contains, end_exclusive, invoice_totals, movement_invoice, parse_dt, valid_invoice
-from ..services import inventory
+from ..services import app_settings, inventory
 from ..services.audit import audit
 from ..timezone_utils import now_cairo
 
@@ -132,6 +132,19 @@ def _out_invoice_to_out(inv: models.StockOutInvoice, items_limit: Optional[int] 
 
 
 # ---------- أدوات مشتركة ----------
+def _resolve_default_tax(db: Session, payload) -> None:
+    """tax_type="default" بيتحوّل **هنا** (قبل فحص الصلاحية) لنسبة % ثابتة على الـ payload: الصلاحية بتتفحص على القيمة الفعلية، والمستند بيحتفظ
+    بالنسبة اللي اتحفظت وقتها حتى لو الإعداد اتغيّر بعد كده. من غير نسبة متضبطة = 400."""
+    if payload.tax_type != "default":
+        return
+    if payload.tax_value is not None:
+        raise HTTPException(status_code=400, detail="الضريبة الافتراضية مفيهاش قيمة تتبعت (tax_value)")
+    rate = app_settings.default_tax_rate(db)
+    if rate is None:
+        raise HTTPException(status_code=400, detail="مفيش نسبة ضريبة افتراضية متضبطة (من الإعدادات)")
+    payload.tax_type, payload.tax_value = "percent", rate
+
+
 def _check_discount_permission(user: models.User, payload) -> None:
     """خصم أو ضريبة فعّالة (قيمة > 0) على إذن الصرف محتاجة stock_out.discount."""
     has_discount = bool(payload.discount_type) and (payload.discount_value or 0) > 0
@@ -268,6 +281,34 @@ def _set_totals(invoice: models.StockOutInvoice, totals: dict) -> None:
 # =====================================================================
 #  إذن إضافة (وارد): completed / voided
 # =====================================================================
+def _last_purchase_prices(db: Session, product_ids) -> dict:
+    """آخر سعر شراء لكل منتج: أحدث بند (بترتيب التسجيل) في إذن إضافة completed (مش ملغي) سعره موجود وأكبر من صفر.
+    الصفر والفاضي مش سعر شراء للافتراضي. بيرجّع {product_id: السعر} للمنتجات اللي ليها شراء سابق بس."""
+    ids = sorted({int(i) for i in product_ids})
+    if not ids:
+        return {}
+    SI, SIV = models.StockInItem, models.StockInInvoice
+    latest = (
+        select(func.max(SI.id)).join(SIV, SIV.id == SI.invoice_id)
+        .where(SI.product_id.in_(ids), SIV.status == "completed", SI.unit_price.isnot(None), SI.unit_price > 0)
+        .group_by(SI.product_id)
+    )
+    return {pid: float(price) for pid, price in db.execute(select(SI.product_id, SI.unit_price).where(SI.id.in_(latest)))}
+
+
+@router.get("/in/last-price/{product_id}")
+def last_purchase_price(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_permission("finance.view")),
+):
+    """آخر سعر شراء للمنتج (للعرض في فورم إذن الإضافة). تكلفة: finance.view بس. null = مفيش شراء سابق (هيتسجل «بدون تكلفة»)."""
+    if not db.query(models.Product.id).filter(models.Product.id == product_id).first():
+        raise HTTPException(status_code=404, detail="المنتج مش موجود")
+    return {"product_id": product_id, "last_purchase_price": _last_purchase_prices(db, [product_id]).get(product_id)}
+
+
+
 @router.post("/in", response_model=schemas.StockInInvoiceOut)
 def add_stock_in(
     payload: schemas.StockInInvoiceCreate,
@@ -290,6 +331,10 @@ def add_stock_in(
         targets = [resolve_receiving_location(idx, item.warehouse_id, item.location_id) for item in payload.items]
         _load_products(db, payload.items)  # قفل المنتجات بترتيب ثابت + التأكد إنها مفعّلة
 
+        # سعر الشراء الفاضي بياخد آخر سعر شراء (لكل الأدوار: ده بيتسجل جوه السيرفر ومبيترجعش لمن ملوش finance.view).
+        # أي قيمة صريحة (حتى صفر) مبتتغيّرش. مفيش شراء سابق: بيفضل null = «بدون تكلفة»
+        defaults = _last_purchase_prices(db, {i.product_id for i in payload.items if i.unit_price is None})
+
         invoice = models.StockInInvoice(
             supplier_id=payload.supplier_id,
             received_by_id=current_user.id,
@@ -305,9 +350,9 @@ def add_stock_in(
         for item, target in zip(payload.items, targets):
             db.add(models.StockInItem(
                 invoice_id=invoice.id, product_id=item.product_id, quantity=float(q3(item.quantity)),
-                unit_price=item.unit_price, location_id=target.id,
+                unit_price=item.unit_price if item.unit_price is not None else defaults.get(item.product_id), location_id=target.id,
             ))
-            inventory.add_stock(db, item.product_id, target.id, item.quantity)
+            inventory.add_stock(db, item.product_id, target.id, item.quantity, ref=f"stock_in:{invoice.id}")
         audit(db, current_user, "stock_in", invoice.id, "create",
               {"items": len(payload.items), "supplier_id": payload.supplier_id})
         db.commit()
@@ -359,7 +404,7 @@ def void_stock_in(
                 detail="مينفعش نلغي الإذن لأن الكميات دي اتصرفت أو اتنقلت أو اتحجزت: " + inventory.shortages_message(bad),
             )
         for (product_id, location_id), qty in sorted(back.items()):
-            inventory.remove_stock(db, product_id, location_id, qty)
+            inventory.remove_stock(db, product_id, location_id, qty, ref=f"stock_in_void:{invoice_id}")
         for product_id, qty in sorted(legacy.items()):
             inventory.adjust_product_total_only(db, product_id, -qty)
         inv.status = "voided"
@@ -393,6 +438,7 @@ def add_stock_out(
         raise HTTPException(status_code=400, detail="لازم تضيف منتج واحد على الأقل في المستند")
     _need(current_user, OUT_CREATE_PERM[payload.status])
     _check_items_basic(payload.items)
+    _resolve_default_tax(db, payload)
     _check_discount_permission(current_user, payload)
     _check_recipient(db, payload.recipient_id)
     status = payload.status
@@ -423,7 +469,7 @@ def add_stock_out(
             if status == "reserved":
                 inventory.reserve_stock(db, product_id, location_id, qty)
             elif status == "completed":
-                inventory.remove_stock(db, product_id, location_id, qty)
+                inventory.remove_stock(db, product_id, location_id, qty, ref=f"stock_out:{invoice.id}")
         db.flush()
         db.refresh(invoice)
         audit(db, current_user, "stock_out", invoice.id, {"quote": "create_quote", "reserved": "create_reserved", "completed": "create"}[status],
@@ -451,6 +497,7 @@ def update_stock_out(
     if not payload.items:
         raise HTTPException(status_code=400, detail="لازم تضيف منتج واحد على الأقل في المستند")
     _check_items_basic(payload.items)
+    _resolve_default_tax(db, payload)
     _check_discount_permission(current_user, payload)
     _check_recipient(db, payload.recipient_id)
 
@@ -579,7 +626,7 @@ def complete_reservation(
                 raise HTTPException(status_code=409, detail="مكان الحجز اتمسح - مينفعش نكمل الصرف. فك الحجز وأنشئ حجز جديد")
         lock_products(db, sorted({it.product_id for it in invoice.items}))
         for (product_id, location_id), qty in sorted(reserved.items()):
-            inventory.fulfill_reservation(db, product_id, location_id, qty)
+            inventory.fulfill_reservation(db, product_id, location_id, qty, ref=f"stock_out:{invoice_id}")
         now = now_cairo()
         invoice.status, invoice.completed_at, invoice.date = "completed", now, now
         audit(db, current_user, "stock_out", invoice.id, "complete", _out_summary(invoice))
@@ -657,7 +704,7 @@ def void_stock_out(
                     inventory.release_reservation(db, product_id, location_id, qty)
             else:
                 for (product_id, location_id), qty in sorted(lines.items()):
-                    inventory.add_stock(db, product_id, location_id, qty)
+                    inventory.add_stock(db, product_id, location_id, qty, ref=f"stock_out_void:{invoice_id}")
                 for product_id, qty in sorted(legacy.items()):
                     inventory.adjust_product_total_only(db, product_id, qty)
         invoice.status = "voided"

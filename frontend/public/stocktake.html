@@ -101,6 +101,7 @@
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="btn btn-outline" @click="exportSheet()"><i class="fa-solid fa-file-excel text-green-600"></i>كشف Excel</button>
+            <label class="flex items-center gap-2 text-xs text-muted" x-show="editable" x-cloak title="وقت العد الفعلي بتاع الورقة. من غيره الأعداد بتتحفظ والسطور بتفضل معلّقة للمراجعة (وقت الاستيراد مش بيتحسب وقت عد)">وقت العد<input type="datetime-local" class="input h-9 w-48 text-xs" x-model="importAt" aria-label="وقت العد الفعلي لملف Excel"></label>
             <label class="btn btn-outline cursor-pointer" x-show="editable" x-cloak :class="importing && 'opacity-60'"><i class="fa-solid fa-upload"></i>رفع الكميات
               <input type="file" class="sr-only" accept=".xlsx" @change="importSheet($event.target.files[0]); $event.target.value = ''" :disabled="importing"></label>
             <button type="button" class="btn btn-primary" x-show="editable" x-cloak @click="submit()" :disabled="busy">إرسال للمراجعة</button>
@@ -111,7 +112,7 @@
         </div>
 
         <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5" x-show="sum" x-cloak>
-          <div class="card card-pad"><div class="kpi-label">الأسطر</div><div class="text-2xl font-bold tabular-nums" x-text="sum && num(sum.lines_total)"></div><div class="text-xs text-muted" x-text="sum && ('معدود ' + num(sum.counted) + ' · متبقي ' + num(sum.uncounted))"></div>
+          <div class="card card-pad"><div class="kpi-label">الأسطر</div><div class="text-2xl font-bold tabular-nums" x-text="sum && num(sum.lines_total)"></div><div class="text-xs text-muted" x-text="sum && ('معدود ' + num(sum.counted) + ' · متبقي ' + num(sum.uncounted))"></div><div class="text-xs text-muted" x-show="sum && (sum.settled || sum.needs_count_time)" x-text="sum && ('اتسوّى ' + num(sum.settled) + ' · معلّق (وقت العد) ' + num(sum.needs_count_time))"></div>
             <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-soft" role="progressbar" :aria-valuenow="progressPct" aria-valuemin="0" aria-valuemax="100"><div class="h-full rounded-full bg-brand-500" :style="'width:' + progressPct + '%'"></div></div></div>
           <div class="card card-pad"><div class="kpi-label">أسطر فيها فرق</div><div class="text-2xl font-bold tabular-nums" x-text="sum && num(sum.diff_lines)"></div></div>
           <div class="card card-pad"><div class="kpi-label">زيادة</div><div class="text-2xl font-bold tabular-nums text-brand-600" x-text="sum && ('+' + num(sum.surplus_qty))"></div></div>
@@ -120,9 +121,15 @@
         </div>
 
         <div class="rounded-xl border border-amber-200 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-200" x-show="st && st.status === 'review'" x-cloak>
-          راجع الفروقات (فلتر «فيها فرق»). عند الاعتماد بيتطبّق الفرق (المعدود − لقطة النظام) على الرصيد الحالي لكل مكان، والأسطر اللي ماتعدّتش بتفضل زي ما هي. لو أي سطر هيخلّي الرصيد سالب أو أقل من المحجوز الاعتماد بيترفض ومفيش حاجة بتتغير.
+          راجع الفروقات (فلتر «فيها فرق»). كل سطر ليه وقت عد: الفرق = المعدود − المتوقع وقت العد (الحركات قبل العد بتحدّث المتوقع)، وعند الاعتماد بيتطبّق على الرصيد الحالي فالحركات بعد العد بتتحفظ. الاعتماد جزئي: السطور السليمة بتتسوّى، واللي معلّق للمراجعة (وقت عد مجهول، سطر قديم، حركة قريبة من وقت العد، أو رصيد هيبقى سالب/أقل من المحجوز) بيفضل زي ما هو والجلسة بتفضل في المراجعة. الأسطر اللي ماتعدّتش بتفضل زي ما هي.
           <p class="mt-2 font-bold" x-show="sum && sum.uncounted > 0" x-text="sum ? ('⚠️ فيه ' + num(sum.uncounted) + ' سطر لسه ماتعدّش — هيفضلوا على رصيدهم الحالي من غير تسوية. ارجع للعدّ لو عايز تكمّلهم قبل الاعتماد.') : ''"></p>
         </div>
+
+        <section class="rounded-xl border border-red-200 bg-red-500/10 px-4 py-3 text-sm text-red-900 dark:text-red-200" x-show="pending.length" x-cloak>
+          <h2 class="mb-1 font-bold" x-text="'أسطر معلّقة للمراجعة (' + pending.length + ') — ما اتسوّتش'"></h2>
+          <ul class="list-disc space-y-0.5 ps-5"><template x-for="p in pending" :key="p.line_id"><li x-text="p.reason_text"></li></template></ul>
+          <p class="mt-1 text-xs">ارجع للعدّ، أعد عد الأسطر دي (إعادة عد فعلية)، وابعت للمراجعة تاني. السطور اللي اتسوّت بتفضل مقفولة.</p>
+        </section>
 
         <section class="card card-pad" x-show="importErrors" x-cloak>
           <h2 class="mb-2 text-sm font-bold text-red-600" x-text="importErrors ? 'أخطاء الاستيراد (' + importErrors.total + ')' : ''"></h2>
@@ -150,15 +157,20 @@
 
           <div class="overflow-x-auto px-3 pt-3" :class="loading && 'opacity-60'">
             <table class="tbl">
-              <thead><tr><th>الصنف</th><th>مكان التخزين</th><th>الرصيد وقت اللقطة</th><th>الكمية الفعلية</th><th>الفرق</th><th>الحالة</th><th x-show="canFinance" x-cloak>قيمة الفرق</th></tr></thead>
+              <thead><tr><th>الصنف</th><th>مكان التخزين</th><th>الكمية الأصلية</th><th>الكمية الفعلية</th><th>الفرق</th><th>الرصيد النهائي المتوقع</th><th>الحالة</th><th x-show="canFinance" x-cloak>قيمة الفرق</th></tr></thead>
               <tbody>
                 <template x-for="l in lines" :key="l.line_id">
                   <tr>
-                    <td class="max-w-[260px]"><div class="truncate font-medium" x-text="l.product_name" :title="l.product_name"></div><div class="truncate text-xs text-muted" x-text="l.sku || l.barcode || ''"></div></td>
+                    <td class="max-w-[260px]"><div class="truncate font-medium" x-text="l.product_name" :title="l.product_name"></div><div class="truncate text-xs text-muted" x-text="l.sku || l.barcode || ''"></div>
+                      <div class="whitespace-normal text-xs text-amber-700 dark:text-amber-300" x-show="l.movement_note" x-text="l.movement_note"></div>
+                      <div class="whitespace-normal text-xs text-muted" x-show="l.moved_since_open && l.state !== 'settled' && st && st.status !== 'approved'">حصلت حركة بعد فتح الجلسة والمتوقع اتحدّث</div>
+                      <div class="whitespace-normal text-xs font-medium text-red-600" x-show="l.state === 'review' && !(l.line_id in dirty)" x-text="l.state_reason_text"></div></td>
                     <td><loc-code :code="l.location_code"></loc-code></td>
                     <td class="tabular-nums" x-text="num(l.system_qty)"></td>
-                    <td class="w-36"><input type="number" class="input h-9" min="0" step="any" inputmode="decimal" :value="shown(l)" :disabled="!editable" data-count-input @input="setCount(l, $event.target.value)" @keydown.enter.prevent="focusNext($event)" :aria-label="'الكمية المعدودة ' + l.product_name"></td>
+                    <td class="w-36"><input type="number" class="input h-9" min="0" step="any" inputmode="decimal" :value="shown(l)" :disabled="!editable" data-count-input @input="setCount(l, $event.target.value)" @keydown.enter.prevent="focusNext($event)" :aria-label="'الكمية المعدودة ' + l.product_name">
+                      <select class="input mt-1 h-8 text-xs" x-show="needsKind(l)" x-cloak @change="setKind(l, $event.target.value)" :aria-label="'نوع التعديل ' + l.product_name"><option value="">نوع التعديل…</option><option value="correction">تصحيح خطأ كتابة</option><option value="recount">إعادة عد فعلية</option></select></td>
                     <td class="font-bold tabular-nums" :class="diffCls(l)" x-text="diffOf(l) === null ? '—' : (diffOf(l) > 0 ? '+' : '') + num(diffOf(l))"></td>
+                    <td class="tabular-nums" x-text="(l.line_id in dirty || l.final_qty === null) ? '—' : num(l.final_qty)" :class="l.final_qty !== null && l.final_qty < 0 && 'text-red-600'"></td>
                     <td><span class="badge" :class="lineStatus(l).cls" x-text="lineStatus(l).label"></span></td>
                     <td class="tabular-nums" x-show="canFinance" x-cloak x-text="l.diff_value != null ? money(l.diff_value) : '—'"></td>
                   </tr>

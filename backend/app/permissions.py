@@ -248,6 +248,7 @@ _add("/api/stock", {
     "GET /out/{invoice_id}/edit-data": (ANY, ("stock_out.quote", "stock_out.reserve")),
     "GET /in": (ALL, ("invoices.view",)),
     "GET /in/{invoice_id}": (ALL, ("invoices.view",)),
+    "GET /in/last-price/{product_id}": (ALL, ("finance.view",)),
     "GET /out": (ALL, ("invoices.view",)),
     "GET /out/{invoice_id}": (ALL, ("invoices.view",)),
     "GET /log": (ANY, ("invoices.view", "transfers.view")),
@@ -335,6 +336,8 @@ _add("/api/stocktakes", {
 _add("/api/settings", {
     "GET /public-url": (ALL, ("settings.company",)),
     "PUT /public-url": (ALL, ("settings.company",)),
+    "GET /default-tax-rate": (ANY, OUT_CREATE + ("settings.company",)),
+    "PUT /default-tax-rate": (ALL, ("settings.company",)),
 })
 
 ENDPOINT_PERMS["GET /api/setup/status"] = (P, ())
